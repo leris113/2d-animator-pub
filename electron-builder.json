@@ -1,0 +1,42 @@
+{
+  "appId": "app.flipdesk.studio",
+  "productName": "FlipDesk",
+  "copyright": "Copyright © FlipDesk Studio",
+  "directories": {
+    "output": "release"
+  },
+  "files": [
+    "dist/**/*",
+    "electron/**/*",
+    "package.json"
+  ],
+  "win": {
+    "icon": "electron/icon.ico",
+    "target": [
+      {
+        "target": "nsis",
+        "arch": ["x64"]
+      },
+      {
+        "target": "portable",
+        "arch": ["x64"]
+      }
+    ],
+    "artifactName": "FlipDesk-${version}-${arch}-${target}.${ext}"
+  },
+  "nsis": {
+    "oneClick": false,
+    "allowToChangeInstallationDirectory": true,
+    "createDesktopShortcut": true,
+    "createStartMenuShortcut": true,
+    "shortcutName": "FlipDesk"
+  },
+  "fileAssociations": [
+    {
+      "ext": "flipdesk.json",
+      "name": "FlipDesk Animation Project",
+      "description": "FlipDesk 2D Animation Studio Project",
+      "role": "Editor"
+    }
+  ]
+}

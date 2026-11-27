@@ -1,0 +1,6 @@
+{
+  "name": "FlipDesk",
+  "description": "A fast, intuitive desktop 2D frame-by-frame flipbook animation studio with layers, onion skinning, smooth brushes, and GIF/WebM export.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
