@@ -489,6 +489,57 @@ export function renderVectorStrokesOnContext(
 }
 
 /**
+ * Resolves a layer's raster image URL at a given frame, falling back to frame 0
+ * when the layer has `holdAcrossFrames` enabled (ideal for static backgrounds & references).
+ */
+export function resolveLayerImageUrl(
+  frame: AnimationFrame,
+  layer: LayerMeta,
+  fallbackFrame0?: AnimationFrame
+): string | undefined {
+  return (
+    frame.layers[layer.id] ||
+    (layer.holdAcrossFrames && fallbackFrame0 ? fallbackFrame0.layers[layer.id] : undefined)
+  );
+}
+
+/**
+ * Draws a layer image into stage coordinates (0..stageW, 0..stageH).
+ * Supports overscan images (larger than stage) by centering them so the
+ * 2.5D multiplane camera can pan/zoom to reveal off-stage artwork cleanly.
+ */
+export function drawLayerImageCentered(
+  ctx: CanvasRenderingContext2D,
+  img: HTMLImageElement,
+  stageW: number,
+  stageH: number,
+  pixelEffect?: boolean
+): void {
+  const isOverscan =
+    img.naturalWidth > stageW + 2 || img.naturalHeight > stageH + 2;
+  const dx = isOverscan ? (stageW - img.naturalWidth) / 2 : 0;
+  const dy = isOverscan ? (stageH - img.naturalHeight) / 2 : 0;
+  const dw = isOverscan ? img.naturalWidth : stageW;
+  const dh = isOverscan ? img.naturalHeight : stageH;
+
+  if (pixelEffect) {
+    const block = Math.max(4, Math.round(stageW / 160));
+    const pw = Math.max(16, Math.round(dw / block));
+    const ph = Math.max(16, Math.round(dh / block));
+    const pix = document.createElement('canvas');
+    pix.width = pw;
+    pix.height = ph;
+    const pctx = pix.getContext('2d')!;
+    pctx.imageSmoothingEnabled = false;
+    pctx.drawImage(img, 0, 0, pw, ph);
+    ctx.imageSmoothingEnabled = false;
+    ctx.drawImage(pix, dx, dy, dw, dh);
+  } else {
+    ctx.drawImage(img, dx, dy, dw, dh);
+  }
+}
+
+/**
  * Composites all visible layers of a single frame (raster + vector strokes) onto a target canvas.
  */
 export async function compositeFrameToCanvas(
@@ -497,10 +548,21 @@ export async function compositeFrameToCanvas(
   layers: LayerMeta[],
   backgroundColor: string,
   includeBackground = true,
-  linkedSwatches?: import('../types/animation').LinkedSwatch[]
+  linkedSwatches?: import('../types/animation').LinkedSwatch[],
+  options?: {
+    fallbackFrame0?: AnimationFrame;
+    skipExcludedFromExport?: boolean;
+    stageWidth?: number;
+    stageHeight?: number;
+  }
 ): Promise<void> {
   const ctx = canvas.getContext('2d');
   if (!ctx) return;
+
+  const stageW = options?.stageWidth ?? canvas.width;
+  const stageH = options?.stageHeight ?? canvas.height;
+  const scaleX = canvas.width / stageW;
+  const scaleY = canvas.height / stageH;
 
   ctx.clearRect(0, 0, canvas.width, canvas.height);
 
@@ -509,9 +571,15 @@ export async function compositeFrameToCanvas(
     ctx.fillRect(0, 0, canvas.width, canvas.height);
   }
 
+  ctx.save();
+  if (scaleX !== 1 || scaleY !== 1) {
+    ctx.scale(scaleX, scaleY);
+  }
+
   for (const layer of layers) {
     if (!layer.visible || layer.opacity <= 0) continue;
-    const dataUrl = frame.layers[layer.id];
+    if (options?.skipExcludedFromExport && layer.excludeFromExport) continue;
+    const dataUrl = resolveLayerImageUrl(frame, layer, options?.fallbackFrame0);
     const hasVectors = frame.vectorStrokes?.some((s) => s.layerId === layer.id);
     if (!dataUrl && !hasVectors) continue;
 
@@ -521,21 +589,7 @@ export async function compositeFrameToCanvas(
     if (dataUrl) {
       try {
         const img = await loadImage(dataUrl);
-        if (layer.pixelEffect) {
-          const block = Math.max(4, Math.round(canvas.width / 160));
-          const pw = Math.max(16, Math.round(canvas.width / block));
-          const ph = Math.max(16, Math.round(canvas.height / block));
-          const pix = document.createElement('canvas');
-          pix.width = pw;
-          pix.height = ph;
-          const pctx = pix.getContext('2d')!;
-          pctx.imageSmoothingEnabled = false;
-          pctx.drawImage(img, 0, 0, pw, ph);
-          ctx.imageSmoothingEnabled = false;
-          ctx.drawImage(pix, 0, 0, canvas.width, canvas.height);
-        } else {
-          ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
-        }
+        drawLayerImageCentered(ctx, img, stageW, stageH, layer.pixelEffect);
       } catch {
         // Skip corrupt image silently
       }
@@ -547,12 +601,15 @@ export async function compositeFrameToCanvas(
 
     ctx.restore();
   }
+
+  ctx.restore();
 }
 
 /**
  * Composites an entire project at an exact exposure timeline frame,
  * evaluating Frame Holds, Layer Keyframe Transforms, 2.5D Multiplane Camera + DOF Blur,
  * Dynamic 2D Lighting & Auto-Shading, Linked Swatches, Vector Strokes, Symbols, and Atmosphere FX.
+ * Skips layers marked `excludeFromExport` (such as rotoscope reference layers).
  */
 export async function compositeProjectAtTimelineFrame(
   canvas: HTMLCanvasElement,
@@ -588,6 +645,7 @@ export async function compositeProjectAtTimelineFrame(
   const frame = project.frames[celIndex];
   if (!frame) return;
 
+  const fallbackFrame0 = project.frames[0];
   const cam = evaluateCameraTransform(project.camera, timelineFrame);
   const lightingEnabled = Boolean(project.lighting?.enabled);
 
@@ -602,11 +660,11 @@ export async function compositeProjectAtTimelineFrame(
 
   // Draw all visible layers with 2.5D Multiplane Parallax + DOF Blur + Keyframe Tweens + Auto-Shading
   for (const layer of project.layers) {
-    if (!layer.visible) continue;
+    if (!layer.visible || layer.excludeFromExport) continue;
     const tf = evaluateLayerTransform(layer.keyframes, layer.opacity, timelineFrame);
     if (tf.opacity <= 0) continue;
 
-    const dataUrl = frame.layers[layer.id];
+    const dataUrl = resolveLayerImageUrl(frame, layer, fallbackFrame0);
     const hasVectors = frame.vectorStrokes?.some((s) => s.layerId === layer.id);
     if (!dataUrl && !hasVectors) continue;
 
@@ -645,21 +703,13 @@ export async function compositeProjectAtTimelineFrame(
     if (dataUrl) {
       try {
         const img = await loadImage(dataUrl);
-        if (layer.pixelEffect) {
-          const block = Math.max(4, Math.round(project.width / 160));
-          const pw = Math.max(16, Math.round(project.width / block));
-          const ph = Math.max(16, Math.round(project.height / block));
-          const pix = document.createElement('canvas');
-          pix.width = pw;
-          pix.height = ph;
-          const pctx = pix.getContext('2d')!;
-          pctx.imageSmoothingEnabled = false;
-          pctx.drawImage(img, 0, 0, pw, ph);
-          drawTarget.imageSmoothingEnabled = false;
-          drawTarget.drawImage(pix, 0, 0, project.width, project.height);
-        } else {
-          drawTarget.drawImage(img, 0, 0, project.width, project.height);
-        }
+        drawLayerImageCentered(
+          drawTarget,
+          img,
+          project.width,
+          project.height,
+          layer.pixelEffect
+        );
       } catch {
         // skip
       }
@@ -762,7 +812,8 @@ export async function generateFrameThumbnail(
   height: number,
   backgroundColor: string,
   maxThumbWidth = 180,
-  linkedSwatches?: import('../types/animation').LinkedSwatch[]
+  linkedSwatches?: import('../types/animation').LinkedSwatch[],
+  fallbackFrame0?: AnimationFrame
 ): Promise<string> {
   const scale = Math.min(1, maxThumbWidth / width);
   const tw = Math.max(40, Math.round(width * scale));
@@ -771,37 +822,24 @@ export async function generateFrameThumbnail(
   canvas.width = tw;
   canvas.height = th;
 
-  if (frame.vectorStrokes && frame.vectorStrokes.length > 0) {
-    const full = document.createElement('canvas');
-    full.width = width;
-    full.height = height;
-    await compositeFrameToCanvas(
-      full,
-      frame,
-      layers,
-      backgroundColor,
-      true,
-      linkedSwatches
-    );
-    const ctx = canvas.getContext('2d');
-    if (ctx) {
-      ctx.drawImage(full, 0, 0, tw, th);
+  await compositeFrameToCanvas(
+    canvas,
+    frame,
+    layers,
+    backgroundColor,
+    true,
+    linkedSwatches,
+    {
+      fallbackFrame0,
+      stageWidth: width,
+      stageHeight: height,
     }
-  } else {
-    await compositeFrameToCanvas(
-      canvas,
-      frame,
-      layers,
-      backgroundColor,
-      true,
-      linkedSwatches
-    );
-  }
+  );
   return canvas.toDataURL('image/jpeg', 0.82);
 }
 
 /**
- * Renders a frame's visible layers tinted in a solid onion-skin hue (e.g. crimson or cyan).
+ * Renders a frame's visible layers tinted in a solid onion-skin hue (e.g. pastel rose or sky blue).
  */
 export async function renderTintedFrameToContext(
   targetCtx: CanvasRenderingContext2D,
@@ -811,7 +849,8 @@ export async function renderTintedFrameToContext(
   height: number,
   tintColor: string | null,
   alpha: number,
-  linkedSwatches?: import('../types/animation').LinkedSwatch[]
+  linkedSwatches?: import('../types/animation').LinkedSwatch[],
+  fallbackFrame0?: AnimationFrame
 ): Promise<void> {
   const off = document.createElement('canvas');
   off.width = width;
@@ -821,8 +860,8 @@ export async function renderTintedFrameToContext(
 
   let hasAnyArtwork = false;
   for (const layer of layers) {
-    if (!layer.visible) continue;
-    const url = frame.layers[layer.id];
+    if (!layer.visible || layer.role === 'reference') continue;
+    const url = resolveLayerImageUrl(frame, layer, fallbackFrame0);
     const hasVectors = frame.vectorStrokes?.some((s) => s.layerId === layer.id);
     if (!url && !hasVectors) continue;
 
@@ -831,7 +870,7 @@ export async function renderTintedFrameToContext(
     if (url) {
       try {
         const img = await loadImage(url);
-        octx.drawImage(img, 0, 0, width, height);
+        drawLayerImageCentered(octx, img, width, height, false);
         hasAnyArtwork = true;
       } catch {
         // skip

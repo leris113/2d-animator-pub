@@ -4,12 +4,42 @@ export type { BrushPreset };
 export type ToolId =
   | 'brush'
   | 'eraser'
+  | 'blur'
   | 'bucket'
   | 'shape'
   | 'select'
   | 'eyedropper'
   | 'text'
   | 'pan';
+
+export type BlurBrushMode = 'gaussian' | 'bokeh' | 'chrome' | 'motion' | 'smudge';
+
+export type LayerRole =
+  | 'background'
+  | 'sketch'
+  | 'lineart'
+  | 'paint'
+  | 'fx'
+  | 'reference';
+
+export type EyeComfortMode = 'slate' | 'taupe' | 'dark-auto-invert' | 'paper';
+
+export type BackdropTexturePreset =
+  | 'none'
+  | 'cold-press'
+  | 'sketchbook'
+  | 'canvas-weave'
+  | 'film-grain'
+  | 'blueprint';
+
+export interface EyeComfortSettings {
+  mode: EyeComfortMode;
+  autoInvertInkColor: '#E4E9F2' | '#B8D4F5';
+  textureEnabled: boolean;
+  texturePreset: BackdropTexturePreset;
+  textureOpacity: number; // 0.05 to 0.75
+  pastelOnionSkin: boolean;
+}
 
 export type ShapeType = 'line' | 'rect' | 'ellipse' | 'arrow';
 
@@ -172,6 +202,11 @@ export interface LayerMeta {
   visible: boolean;
   locked: boolean;
   opacity: number; // 0 to 1
+  role?: LayerRole;
+  /** If true, layer is visible on stage for sketching/rotoscoping but skipped in final exports */
+  excludeFromExport?: boolean;
+  /** If true, frame 0 artwork persists across all frames unless overridden */
+  holdAcrossFrames?: boolean;
   pixelEffect?: boolean;
   /** 2.5D Multiplane depth: -100 (distant sky) .. 0 (midground) .. +100 (foreground) */
   zDepth?: number;
@@ -255,6 +290,8 @@ export interface ToolSettings {
   brushHardness: number; // 0.1 to 1
   brushSpacing: number; // 0.08 to 2.0
   brushJitter: number; // 0 to 1
+  /** When false, disables live stabilizer lag and post-stroke path simplification (raw 1:1 lines) */
+  strokeCorrection: boolean;
   /** When true, brush strokes are saved as editable vector strokes linked to swatches */
   vectorStrokeMode: boolean;
   /** Optional active seamless texture ID for textured brush strokes */
@@ -263,6 +300,9 @@ export interface ToolSettings {
   textureOpacity: number; // 0.1 to 1
   eraserSize: number;
   eraserHardness: number; // 0.2 to 1
+  blurMode: BlurBrushMode;
+  blurSize: number;
+  blurStrength: number; // 0.1 to 1
   bucketTolerance: number; // 0 to 100
   bucketUseAllLayers: boolean;
   bucketMultiFrame: boolean;
@@ -274,6 +314,88 @@ export interface ToolSettings {
   shapeStrokeWidth: number;
   textSize: number;
   textBold: boolean;
+}
+
+export type AdjustmentId =
+  | 'hsb'
+  | 'color-balance'
+  | 'curves'
+  | 'gradient-map'
+  | 'gaussian-blur'
+  | 'motion-blur'
+  | 'perspective-blur'
+  | 'noise'
+  | 'sharpen'
+  | 'bloom'
+  | 'glitch'
+  | 'halftone'
+  | 'chromatic-aberration'
+  | 'liquify'
+  | 'clone';
+
+export type LiquifyMode = 'push' | 'twirl' | 'pinch' | 'expand';
+
+export type GradientMapPresetId =
+  | 'sunset'
+  | 'noir'
+  | 'sepia'
+  | 'teal-amber'
+  | 'rose-slate'
+  | 'neon-dusk';
+
+export interface AdjustmentParams {
+  // HSB
+  hue: number; // -180 to 180
+  saturation: number; // -100 to 100
+  brightness: number; // -100 to 100
+  // Color Balance
+  redCyan: number; // -100 to 100
+  greenMagenta: number; // -100 to 100
+  blueYellow: number; // -100 to 100
+  // Curves
+  shadows: number; // -50 to 50
+  midtones: number; // -50 to 50
+  highlights: number; // -50 to 50
+  contrast: number; // -60 to 60
+  // Gradient Map
+  gradientPreset: GradientMapPresetId;
+  gradientIntensity: number; // 0 to 100
+  // Blurs
+  blurRadius: number; // 0 to 40
+  motionDistance: number; // 0 to 60
+  motionAngle: number; // 0 to 360
+  perspectiveStrength: number; // 0 to 50
+  perspectiveCenterX: number; // 0 to 100 (%)
+  perspectiveCenterY: number; // 0 to 100 (%)
+  // Noise / Sharpen / Bloom
+  noiseAmount: number; // 0 to 100
+  noiseMonochrome: boolean;
+  sharpenAmount: number; // 0 to 100
+  bloomThreshold: number; // 10 to 95
+  bloomRadius: number; // 2 to 36
+  bloomIntensity: number; // 0 to 100
+  // Glitch / Halftone / Chromatic
+  glitchShift: number; // 0 to 60
+  glitchRgb: number; // 0 to 30
+  glitchDensity: number; // 5 to 100
+  halftoneSize: number; // 3 to 18
+  halftoneAngle: number; // 0 to 90
+  halftoneContrast: number; // 0 to 100
+  chromaOffset: number; // 0 to 30
+  chromaAngle: number; // 0 to 360
+  // Liquify (interactive on-canvas warp)
+  liquifyMode: LiquifyMode;
+  liquifySize: number; // 20 to 200
+  liquifyStrength: number; // 10 to 100
+  // Clone Offset Stamp
+  cloneOffsetX: number; // -300 to 300
+  cloneOffsetY: number; // -300 to 300
+  cloneOpacity: number; // 10 to 100
+}
+
+export interface ActiveAdjustmentSession {
+  id: AdjustmentId;
+  params: AdjustmentParams;
 }
 
 export interface AnimationProject {
@@ -295,6 +417,8 @@ export interface AnimationProject {
   symbolInstances?: SymbolInstance[];
   markers?: TimelineMarker[];
   audioTrack?: AudioTrackMeta | null;
+  eyeComfort?: EyeComfortSettings;
+  overscanEnabled?: boolean;
   createdAt: number;
   updatedAt: number;
 }
@@ -320,10 +444,20 @@ export interface CanvasPreset {
 
 export const CANVAS_PRESETS: CanvasPreset[] = [
   { id: 'hd-16-9', label: 'YouTube / HD', ratio: '16:9', width: 1280, height: 720 },
+  { id: 'fhd-16-9', label: 'Full HD 1080p', ratio: '16:9', width: 1920, height: 1080 },
   { id: 'square-1-1', label: 'Square / Social', ratio: '1:1', width: 960, height: 960 },
   { id: 'vertical-9-16', label: 'Shorts / Reels', ratio: '9:16', width: 720, height: 1280 },
   { id: 'classic-4-3', label: 'Classic TV', ratio: '4:3', width: 1024, height: 768 },
 ];
+
+export const DEFAULT_EYE_COMFORT: EyeComfortSettings = {
+  mode: 'slate',
+  autoInvertInkColor: '#E4E9F2',
+  textureEnabled: true,
+  texturePreset: 'cold-press',
+  textureOpacity: 0.22,
+  pastelOnionSkin: true,
+};
 
 export const FPS_OPTIONS = [6, 8, 12, 16, 24, 30];
 

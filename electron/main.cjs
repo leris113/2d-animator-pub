@@ -41,8 +41,9 @@ function createWindow() {
   mainWindow = new BrowserWindow({
     width: 1440,
     height: 900,
-    minWidth: 1024,
-    minHeight: 680,
+    minWidth: 720,
+    minHeight: 520,
+    resizable: true,
     title: 'FlipDesk — Desktop 2D Animation Studio',
     backgroundColor: '#141518',
     icon: fs.existsSync(iconPath) ? iconPath : undefined,

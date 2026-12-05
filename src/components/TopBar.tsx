@@ -12,9 +12,13 @@ import {
   Download,
   Keyboard,
   SlidersHorizontal,
-  Monitor,
+  Settings,
+  Expand,
+  Eye,
+  Wand2,
 } from 'lucide-react';
-import { GridStyle, OnionSkinSettings } from '../types/animation';
+import { AdjustmentId, GridStyle, OnionSkinSettings } from '../types/animation';
+import { ADJUSTMENT_MENU_ITEMS } from '../utils/adjustmentsEngine';
 
 interface TopBarProps {
   projectName: string;
@@ -31,6 +35,13 @@ interface TopBarProps {
   onChangeGridStyle: (style: GridStyle) => void;
   onionSkin: OnionSkinSettings;
   onChangeOnionSkin: (next: OnionSkinSettings) => void;
+  overscanEnabled: boolean;
+  onToggleOverscan: () => void;
+  activeAdjustmentId: AdjustmentId | null;
+  onSelectAdjustment: (id: AdjustmentId) => void;
+  zenMode: boolean;
+  onToggleZenMode: () => void;
+  onOpenProjectSettings: () => void;
   onOpenProjects: () => void;
   onNewProject: () => void;
   onOpenExport: () => void;
@@ -64,6 +75,13 @@ export const TopBar: React.FC<TopBarProps> = ({
   onChangeGridStyle,
   onionSkin,
   onChangeOnionSkin,
+  overscanEnabled,
+  onToggleOverscan,
+  activeAdjustmentId,
+  onSelectAdjustment,
+  zenMode,
+  onToggleZenMode,
+  onOpenProjectSettings,
   onOpenProjects,
   onNewProject,
   onOpenExport,
@@ -74,7 +92,7 @@ export const TopBar: React.FC<TopBarProps> = ({
 }) => {
   const [editingTitle, setEditingTitle] = useState(false);
   const [draftTitle, setDraftTitle] = useState(projectName);
-  const [openMenu, setOpenMenu] = useState<'onion' | 'grid' | null>(null);
+  const [openMenu, setOpenMenu] = useState<'onion' | 'grid' | 'adjustments' | null>(null);
   const menuContainerRef = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
@@ -427,28 +445,122 @@ export const TopBar: React.FC<TopBarProps> = ({
             </div>
           )}
         </div>
+        {/* Adjustments Icon & FlipDesk Studio Menu */}
+        <div className="relative">
+          <button
+            onClick={() =>
+              setOpenMenu(openMenu === 'adjustments' ? null : 'adjustments')
+            }
+            title="Layer Adjustments & Filters (Color, Blur, FX, Liquify)"
+            aria-label="Adjustments"
+            aria-expanded={openMenu === 'adjustments'}
+            className={`flex items-center gap-1.5 px-2.5 py-1.5 rounded-md text-xs font-medium transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+              activeAdjustmentId || openMenu === 'adjustments'
+                ? 'bg-[#F05438] text-white shadow-sm'
+                : 'text-[#A6AEBC] hover:text-white hover:bg-[#262932]'
+            }`}
+          >
+            <Wand2 className="w-3.5 h-3.5" />
+            <span>Adjust</span>
+          </button>
+
+          {openMenu === 'adjustments' && (
+            <div className="absolute top-full right-0 mt-2 w-60 max-h-[75vh] overflow-y-auto bg-[#1B1D22] border border-[#323642] rounded-lg shadow-2xl p-2 z-50">
+              <div className="px-2 pt-0.5 pb-2 mb-1 border-b border-[#2A2D36] flex items-center justify-between">
+                <span className="text-xs font-semibold text-[#F5F7FA]">
+                  Layer Adjustments
+                </span>
+                <span className="text-[10px] text-[#7D8596]">Active Layer</span>
+              </div>
+
+              {(['Color', 'Blur', 'Effects', 'Warp & Stamp'] as const).map(
+                (group, gIdx) => {
+                  const items = ADJUSTMENT_MENU_ITEMS.filter(
+                    (it) => it.group === group
+                  );
+                  return (
+                    <div
+                      key={group}
+                      className={
+                        gIdx > 0 ? 'mt-1.5 pt-1.5 border-t border-[#262932]' : ''
+                      }
+                    >
+                      <div className="px-2 py-1 text-[10px] font-medium text-[#7D8596]">
+                        {group}
+                      </div>
+                      <div className="space-y-0.5">
+                        {items.map((item) => {
+                          const isCurrent = activeAdjustmentId === item.id;
+                          return (
+                            <button
+                              key={item.id}
+                              onClick={() => {
+                                onSelectAdjustment(item.id);
+                                setOpenMenu(null);
+                              }}
+                              title={item.description}
+                              className={`w-full text-left px-2.5 py-1.5 rounded-md text-xs font-medium transition-colors flex items-center justify-between cursor-pointer ${
+                                isCurrent
+                                  ? 'bg-[#F05438] text-white'
+                                  : 'text-[#D4D9E2] hover:bg-[#262932] hover:text-white'
+                              }`}
+                            >
+                              <span className="truncate">{item.label}</span>
+                            </button>
+                          );
+                        })}
+                      </div>
+                    </div>
+                  );
+                }
+              )}
+            </div>
+          )}
+        </div>
+
+        {/* Extended Stage / Overscan Toggle */}
+        <button
+          onClick={onToggleOverscan}
+          title="Extended Stage (Overscan): Draw outside the camera frame so the 2.5D camera can pan and reveal it (X)"
+          className={`flex items-center gap-1.5 px-2.5 py-1.5 rounded-md text-xs font-medium transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+            overscanEnabled
+              ? 'bg-[#F05438]/20 text-[#FF8770] border border-[#F05438]/50'
+              : 'text-[#A6AEBC] hover:text-white hover:bg-[#262932]'
+          }`}
+        >
+          <Expand className="w-3.5 h-3.5" />
+          <span>Overscan</span>
+        </button>
+
+        {/* Zen Mode Toggle */}
+        <button
+          onClick={onToggleZenMode}
+          title="Zen Mode: Hide panels & toolbars for calm, distraction-free drawing (Z)"
+          className={`p-1.5 rounded-md transition-colors cursor-pointer ${
+            zenMode
+              ? 'bg-[#2A9D8F]/25 text-[#6EE7D8]'
+              : 'text-[#9BA3B4] hover:text-white hover:bg-[#262932]'
+          }`}
+        >
+          <Eye className="w-4 h-4" />
+        </button>
       </div>
 
-      {/* Zone 3: Desktop App Install, Shortcuts & Export CTA */}
-      <div className="flex items-center gap-2 shrink-0">
-        {!isDesktopInstalled && onClickInstallDesktop && (
-          <button
-            onClick={onClickInstallDesktop}
-            title={
-              isPWAInstallable
-                ? 'Install FlipDesk as a Windows Desktop App'
-                : 'Install FlipDesk on Windows (Desktop App & .exe)'
-            }
-            className="flex items-center gap-1.5 px-2.5 py-1.5 rounded-md border border-[#323642] bg-[#23262E] hover:bg-[#2E323D] text-xs font-medium text-[#E4E7EE] hover:text-white transition-colors whitespace-nowrap shrink-0 cursor-pointer"
-          >
-            <Monitor className="w-3.5 h-3.5 text-[#F05438]" />
-            <span>{isPWAInstallable ? 'Install App' : 'Windows App'}</span>
-          </button>
-        )}
+      {/* Zone 3: Project Settings, Shortcuts & Export CTA */}
+      <div className="flex items-center gap-1.5 shrink-0">
+        <button
+          onClick={onOpenProjectSettings}
+          title="Project & Canvas Settings (Canvas Size, Eye-Comfort, Background Textures)"
+          aria-label="Project Settings"
+          className="p-1.5 rounded-md text-[#B8BFCC] hover:text-white hover:bg-[#262932] transition-colors cursor-pointer"
+        >
+          <Settings className="w-4 h-4" />
+        </button>
 
         <button
           onClick={onOpenShortcuts}
-          title="Keyboard Shortcuts (?)"
+          title="Adjustable Keyboard Shortcuts (?)"
+          aria-label="Keyboard Shortcuts"
           className="p-1.5 rounded-md text-[#9BA3B4] hover:text-white hover:bg-[#262932] transition-colors cursor-pointer"
         >
           <Keyboard className="w-4 h-4" />

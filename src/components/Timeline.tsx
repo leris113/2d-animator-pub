@@ -69,6 +69,7 @@ export type DockTab =
   | 'audio';
 
 interface TimelineProps {
+  height?: number;
   frames: AnimationFrame[];
   currentFrameIndex: number;
   timelineFrame: number;
@@ -166,6 +167,7 @@ function formatTimecode(frameIndex: number, fps: number): string {
 }
 
 export const Timeline: React.FC<TimelineProps> = ({
+  height = 190,
   frames,
   currentFrameIndex,
   timelineFrame,
@@ -307,8 +309,11 @@ export const Timeline: React.FC<TimelineProps> = ({
   };
 
   const { slots } = buildExposureMap(frames);
-  const thumbHeight = 70;
-  const baseThumbWidth = Math.max(66, Math.min(120, Math.round(thumbHeight * aspectRatio)));
+  const thumbHeight = Math.max(54, Math.min(180, height - 120));
+  const baseThumbWidth = Math.max(
+    66,
+    Math.min(220, Math.round(thumbHeight * aspectRatio))
+  );
 
   // Motion & Camera evaluated values at current timelineFrame
   const layerKfAtCurrent = activeLayer?.keyframes?.find(
@@ -335,9 +340,8 @@ export const Timeline: React.FC<TimelineProps> = ({
 
   return (
     <footer
-      className={`shrink-0 bg-[#1B1D22] border-t border-[#2A2D36] flex flex-col z-20 transition-[height] duration-150 ${
-        collapsed ? 'h-10' : 'h-[190px]'
-      }`}
+      style={{ height: collapsed ? 40 : height }}
+      className="shrink-0 bg-[#1B1D22] border-t border-[#2A2D36] flex flex-col z-20"
     >
       {/* Top Transport + Collapsible Dock Tabs Bar */}
       <div className="h-10 shrink-0 px-3 border-b border-[#252831] flex items-center justify-between gap-3">
@@ -484,7 +488,7 @@ export const Timeline: React.FC<TimelineProps> = ({
           })}
         </div>
 
-        {/* Right: Quick Frame Actions + Collapse Toggle */}
+        {/* Right: Quick Frame & Keyframe Actions + Collapse Toggle */}
         <div className="flex items-center gap-1 shrink-0">
           <button
             onClick={onAddFrame}
@@ -493,6 +497,29 @@ export const Timeline: React.FC<TimelineProps> = ({
           >
             <Plus className="w-3.5 h-3.5" />
             <span>Frame</span>
+          </button>
+
+          <button
+            onClick={() => {
+              onUpsertLayerKeyframe({
+                frame: timelineFrame,
+                x: Math.round(evalLayer.x),
+                y: Math.round(evalLayer.y),
+                scale: Number(evalLayer.scale.toFixed(2)),
+                rotation: Math.round(evalLayer.rotation),
+                opacity: Number(evalLayer.opacity.toFixed(2)),
+                easing: layerKfAtCurrent?.easing || 'easeInOut',
+              });
+            }}
+            title="Add or update a motion keyframe on the active layer at this frame (K)"
+            className={`flex items-center gap-1 px-2 py-1 rounded-md text-xs font-medium whitespace-nowrap transition-colors cursor-pointer ${
+              layerKfAtCurrent
+                ? 'bg-[#F4A261]/20 text-[#F4A261] border border-[#F4A261]/50 hover:bg-[#F4A261]/30'
+                : 'bg-[#252832] hover:bg-[#303442] text-[#EEF0F4]'
+            }`}
+          >
+            <Diamond className={`w-3 h-3 ${layerKfAtCurrent ? 'fill-[#F4A261]' : 'text-[#F4A261]'}`} />
+            <span>{layerKfAtCurrent ? 'Keyed' : 'Keyframe'}</span>
           </button>
 
           <button

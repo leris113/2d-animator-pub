@@ -27,10 +27,20 @@ import {
   LassoSelect,
   Sun,
   Layers as LayersIcon,
+  ImagePlus,
+  Film,
+  Pin,
+  FileOutput,
+  Droplet,
 } from 'lucide-react';
 import {
   ANIMATOR_SWATCHES,
+  BackdropTexturePreset,
+  BlurBrushMode,
+  EyeComfortMode,
+  EyeComfortSettings,
   LayerMeta,
+  LayerRole,
   LinkedSwatch,
   ShapeType,
   TextureAsset,
@@ -40,8 +50,10 @@ import {
 import { getBrushDefinition } from '../utils/brushCatalog';
 import { getBrushPreviewDataUrl } from '../utils/brushRenderer';
 import { hexToHsv, hsvToHex } from '../utils/canvasUtils';
+import { BACKDROP_TEXTURE_PRESETS } from '../utils/backdropTextures';
 
 interface RightPanelProps {
+  width?: number;
   activeTool: ToolId;
   toolSettings: ToolSettings;
   onUpdateToolSettings: (patch: Partial<ToolSettings>) => void;
@@ -57,13 +69,19 @@ interface RightPanelProps {
   onAddLinkedSwatch: (hex: string) => void;
   backgroundColor: string;
   onChangeBackgroundColor: (hex: string) => void;
+  eyeComfort: EyeComfortSettings;
+  onUpdateEyeComfort: (patch: Partial<EyeComfortSettings>) => void;
   layers: LayerMeta[];
   activeLayerId: string;
   onSelectLayer: (layerId: string) => void;
-  onAddLayer: () => void;
+  onAddLayer: (role?: LayerRole) => void;
+  onImportReferenceImage: (file: File) => void;
+  onOpenRotoscopeModal: () => void;
   onDeleteLayer: (layerId: string) => void;
   onToggleLayerVisibility: (layerId: string) => void;
   onToggleLayerLock: (layerId: string) => void;
+  onToggleLayerHoldAll: (layerId: string) => void;
+  onToggleLayerExcludeExport: (layerId: string) => void;
   onChangeLayerOpacity: (layerId: string, opacity: number) => void;
   onChangeLayerZDepth: (layerId: string, zDepth: number) => void;
   onToggleLayerLighting: (layerId: string) => void;
@@ -79,7 +97,16 @@ interface RightPanelProps {
 
 const PAPER_SWATCHES = ['#FFFFFF', '#FBF7EE', '#F1F5F9', '#1E2128', '#0D0E12'];
 
+const BLUR_MODES: { id: BlurBrushMode; label: string; hint: string }[] = [
+  { id: 'gaussian', label: 'Gaussian', hint: 'Smooth optical softening' },
+  { id: 'bokeh', label: 'Bokeh', hint: 'Luminous out-of-focus discs' },
+  { id: 'chrome', label: 'Chrome', hint: 'Metallic specular sheen' },
+  { id: 'motion', label: 'Motion', hint: 'Directional speed streaks' },
+  { id: 'smudge', label: 'Smudge', hint: 'Soft finger-blend drag' },
+];
+
 export const RightPanel: React.FC<RightPanelProps> = ({
+  width = 272,
   activeTool,
   toolSettings,
   onUpdateToolSettings,
@@ -95,13 +122,19 @@ export const RightPanel: React.FC<RightPanelProps> = ({
   onAddLinkedSwatch,
   backgroundColor,
   onChangeBackgroundColor,
+  eyeComfort,
+  onUpdateEyeComfort,
   layers,
   activeLayerId,
   onSelectLayer,
   onAddLayer,
+  onImportReferenceImage,
+  onOpenRotoscopeModal,
   onDeleteLayer,
   onToggleLayerVisibility,
   onToggleLayerLock,
+  onToggleLayerHoldAll,
+  onToggleLayerExcludeExport,
   onChangeLayerOpacity,
   onChangeLayerZDepth,
   onToggleLayerLighting,
@@ -118,6 +151,7 @@ export const RightPanel: React.FC<RightPanelProps> = ({
   const [layerNameDraft, setLayerNameDraft] = useState('');
   const [showBrushSettings, setShowBrushSettings] = useState(false);
   const svBoxRef = useRef<HTMLDivElement>(null);
+  const refImageInputRef = useRef<HTMLInputElement>(null);
 
   useEffect(() => {
     setHexInput(activeColor);
@@ -159,7 +193,10 @@ export const RightPanel: React.FC<RightPanelProps> = ({
   const activeLinkedSwatch = linkedSwatches.find((s) => s.id === activeSwatchId);
 
   return (
-    <aside className="w-[272px] shrink-0 bg-[#1B1D22] border-l border-[#2A2D36] flex flex-col overflow-hidden z-20">
+    <aside
+      style={{ width }}
+      className="shrink-0 bg-[#1B1D22] border-l border-[#2A2D36] flex flex-col overflow-hidden z-20"
+    >
       <div className="flex-1 overflow-y-auto divide-y divide-[#2A2D36]">
         {/* Section 1: Contextual Tool Properties */}
         <section className="p-4 space-y-3.5">
@@ -167,6 +204,7 @@ export const RightPanel: React.FC<RightPanelProps> = ({
             <h2 className="text-xs font-semibold text-[#EEF0F4]">
               {activeTool === 'brush' && 'Brush Options'}
               {activeTool === 'eraser' && 'Eraser Settings'}
+              {activeTool === 'blur' && 'Blur & FX Brush'}
               {activeTool === 'bucket' && 'Fill Bucket'}
               {activeTool === 'shape' && 'Shape Tool'}
               {activeTool === 'select' && 'Select & Vector Edit'}
@@ -247,6 +285,28 @@ export const RightPanel: React.FC<RightPanelProps> = ({
                     </span>
                   </button>
 
+                  {/* Stroke Correction / Auto-Smooth Toggle */}
+                  <button
+                    onClick={() =>
+                      onUpdateToolSettings({
+                        strokeCorrection: !toolSettings.strokeCorrection,
+                      })
+                    }
+                    title="When Off, disables live stabilizer lag and post-stroke path smoothing for exact 1:1 raw strokes"
+                    className="w-full flex items-center justify-between px-2.5 py-1.5 rounded-md bg-[#16181D] border border-[#262932] hover:border-[#363B48] text-xs transition-colors cursor-pointer"
+                  >
+                    <span className="text-[#A9B1C0]">Stroke Correction</span>
+                    <span
+                      className={`font-mono text-[11px] font-medium ${
+                        toolSettings.strokeCorrection
+                          ? 'text-[#F05438]'
+                          : 'text-[#6F7787]'
+                      }`}
+                    >
+                      {toolSettings.strokeCorrection ? 'On · Smooth' : 'Off · Raw'}
+                    </span>
+                  </button>
+
                   <SliderRow
                     label="Size"
                     valueDisplay={`${toolSettings.brushSize}px`}
@@ -306,13 +366,24 @@ export const RightPanel: React.FC<RightPanelProps> = ({
                       />
                       <SliderRow
                         label="Stabilizer"
-                        valueDisplay={`${Math.round(toolSettings.brushSmoothing * 100)}%`}
+                        valueDisplay={
+                          toolSettings.strokeCorrection
+                            ? `${Math.round(toolSettings.brushSmoothing * 100)}%`
+                            : 'Off'
+                        }
                         min={0}
                         max={90}
                         step={5}
-                        value={Math.round(toolSettings.brushSmoothing * 100)}
+                        value={
+                          toolSettings.strokeCorrection
+                            ? Math.round(toolSettings.brushSmoothing * 100)
+                            : 0
+                        }
                         onChange={(v) =>
-                          onUpdateToolSettings({ brushSmoothing: v / 100 })
+                          onUpdateToolSettings({
+                            brushSmoothing: v / 100,
+                            strokeCorrection: v > 0,
+                          })
                         }
                       />
                       <button
@@ -324,6 +395,7 @@ export const RightPanel: React.FC<RightPanelProps> = ({
                             brushSpacing: activeDef.defaultSpacing,
                             brushJitter: activeDef.defaultJitter,
                             brushSmoothing: 0.35,
+                            strokeCorrection: false,
                           })
                         }
                         className="w-full flex items-center justify-center gap-1.5 py-1.5 rounded-md bg-[#23262E] hover:bg-[#2C303A] text-[11px] font-medium text-[#C5CBD6] transition-colors cursor-pointer"
@@ -405,7 +477,60 @@ export const RightPanel: React.FC<RightPanelProps> = ({
                   onUpdateToolSettings({ eraserHardness: v / 100 })
                 }
               />
+              <p className="text-[11px] text-[#838B9B] leading-snug">
+                Works seamlessly on both raster paint and vector brush strokes.
+              </p>
             </>
+          )}
+
+          {activeTool === 'blur' && (
+            <div className="space-y-3">
+              <div className="grid grid-cols-3 gap-1 p-1 rounded-lg bg-[#141518] border border-[#262932]">
+                {BLUR_MODES.map((m) => {
+                  const active = toolSettings.blurMode === m.id;
+                  return (
+                    <button
+                      key={m.id}
+                      onClick={() => onUpdateToolSettings({ blurMode: m.id })}
+                      title={m.hint}
+                      className={`py-1.5 px-1 rounded text-[11px] font-medium transition-colors cursor-pointer ${
+                        active
+                          ? 'bg-[#F05438] text-white'
+                          : 'text-[#8F97A7] hover:text-white hover:bg-[#23262F]'
+                      }`}
+                    >
+                      {m.label}
+                    </button>
+                  );
+                })}
+              </div>
+              <div className="flex items-center gap-1.5 text-[11px] text-[#8E96A8]">
+                <Droplet className="w-3 h-3 text-[#7FB3FF] shrink-0" />
+                <span>
+                  {BLUR_MODES.find((m) => m.id === toolSettings.blurMode)?.hint}
+                </span>
+              </div>
+              <SliderRow
+                label="Brush Size"
+                valueDisplay={`${toolSettings.blurSize}px`}
+                min={10}
+                max={140}
+                step={2}
+                value={toolSettings.blurSize}
+                onChange={(v) => onUpdateToolSettings({ blurSize: v })}
+              />
+              <SliderRow
+                label="Effect Strength"
+                valueDisplay={`${Math.round(toolSettings.blurStrength * 100)}%`}
+                min={10}
+                max={100}
+                step={5}
+                value={Math.round(toolSettings.blurStrength * 100)}
+                onChange={(v) =>
+                  onUpdateToolSettings({ blurStrength: v / 100 })
+                }
+              />
+            </div>
           )}
 
           {activeTool === 'bucket' && (
@@ -911,44 +1036,169 @@ export const RightPanel: React.FC<RightPanelProps> = ({
             </div>
           )}
 
-          {/* Paper Background Tone */}
-          <div className="flex items-center justify-between pt-2 border-t border-[#252831]">
-            <span className="text-[11px] text-[#9BA3B4]">Paper Backdrop</span>
-            <div className="flex items-center gap-1">
-              {PAPER_SWATCHES.map((bg) => (
+          {/* Eye-Comfort Canvas & Background Texture Quick Controls */}
+          <div className="pt-2.5 border-t border-[#252831] space-y-2">
+            <div className="flex items-center justify-between">
+              <span className="text-[11px] font-medium text-[#C5CBD6]">
+                Eye-Comfort Backdrop
+              </span>
+              <div className="flex items-center gap-1">
+                {PAPER_SWATCHES.map((bg) => (
+                  <button
+                    key={bg}
+                    onClick={() => onChangeBackgroundColor(bg)}
+                    title={`Export Paper: ${bg}`}
+                    className={`w-3.5 h-3.5 rounded-full border cursor-pointer ${
+                      backgroundColor.toUpperCase() === bg
+                        ? 'border-[#F05438] scale-110'
+                        : 'border-[#3C414E]'
+                    }`}
+                    style={{ backgroundColor: bg }}
+                  />
+                ))}
+              </div>
+            </div>
+
+            <div className="grid grid-cols-4 gap-1">
+              {(
+                [
+                  { id: 'slate', label: 'Slate' },
+                  { id: 'taupe', label: 'Taupe' },
+                  { id: 'dark-auto-invert', label: 'Dark Ink' },
+                  { id: 'paper', label: 'Paper' },
+                ] as { id: EyeComfortMode; label: string }[]
+              ).map((m) => (
                 <button
-                  key={bg}
-                  onClick={() => onChangeBackgroundColor(bg)}
-                  title={`Paper: ${bg}`}
-                  className={`w-4 h-4 rounded-full border cursor-pointer ${
-                    backgroundColor.toUpperCase() === bg
-                      ? 'border-[#F05438] scale-110'
-                      : 'border-[#3C414E]'
+                  key={m.id}
+                  onClick={() => onUpdateEyeComfort({ mode: m.id })}
+                  className={`py-1 rounded text-[10px] font-medium transition-colors cursor-pointer ${
+                    eyeComfort.mode === m.id
+                      ? 'bg-[#2C313E] text-white border border-[#F05438]/70'
+                      : 'bg-[#141518] text-[#8E96A8] border border-[#262932] hover:text-white'
                   }`}
-                  style={{ backgroundColor: bg }}
-                />
+                >
+                  {m.label}
+                </button>
               ))}
+            </div>
+
+            {/* Background Texture Selector + Disable Toggle */}
+            <div className="flex items-center gap-1.5">
+              <select
+                value={eyeComfort.textureEnabled ? eyeComfort.texturePreset : 'none'}
+                onChange={(e) => {
+                  const val = e.target.value as BackdropTexturePreset;
+                  if (val === 'none') {
+                    onUpdateEyeComfort({ textureEnabled: false, texturePreset: 'none' });
+                  } else {
+                    onUpdateEyeComfort({ textureEnabled: true, texturePreset: val });
+                  }
+                }}
+                aria-label="Canvas background texture"
+                className="flex-1 min-w-0 bg-[#141518] border border-[#2B2F3A] rounded px-2 py-1 text-[11px] text-[#D2D7E0] focus:outline-none focus:border-[#F05438] cursor-pointer"
+              >
+                {BACKDROP_TEXTURE_PRESETS.map((p) => (
+                  <option key={p.id} value={p.id}>
+                    Tex: {p.label}
+                  </option>
+                ))}
+              </select>
+              <button
+                onClick={() =>
+                  onUpdateEyeComfort({
+                    textureEnabled: !eyeComfort.textureEnabled,
+                    texturePreset:
+                      !eyeComfort.textureEnabled && eyeComfort.texturePreset === 'none'
+                        ? 'cold-press'
+                        : eyeComfort.texturePreset,
+                  })
+                }
+                title="Toggle background surface texture on or off"
+                className={`px-2 py-1 rounded text-[10px] font-semibold shrink-0 cursor-pointer ${
+                  eyeComfort.textureEnabled && eyeComfort.texturePreset !== 'none'
+                    ? 'bg-[#2A9D8F]/25 text-[#7CE5D7] border border-[#2A9D8F]/40'
+                    : 'bg-[#23262E] text-[#8B93A3] hover:text-white'
+                }`}
+              >
+                {eyeComfort.textureEnabled && eyeComfort.texturePreset !== 'none'
+                  ? 'On'
+                  : 'Off'}
+              </button>
             </div>
           </div>
         </section>
 
-        {/* Section 3: Layers Stack */}
+        {/* Section 3: Layers Stack (Up to 12 Layers + Roles + Reference Import) */}
         <section className="p-4 space-y-3">
           <div className="flex items-center justify-between">
             <h2 className="text-xs font-semibold text-[#EEF0F4]">
               Layers
               <span className="ml-1.5 font-mono text-[11px] font-normal text-[#7E8696] tabular-nums">
-                {layers.length}/5
+                {layers.length}/12
               </span>
             </h2>
             <button
-              onClick={onAddLayer}
-              disabled={layers.length >= 5}
-              title="Add New Layer (max 5)"
+              onClick={() => onAddLayer('paint')}
+              disabled={layers.length >= 12}
+              title="Add New Layer (max 12)"
               className="flex items-center gap-1 px-2 py-1 rounded bg-[#252832] hover:bg-[#2F3340] disabled:opacity-35 disabled:pointer-events-none text-[11px] font-medium text-[#E4E7EE] transition-colors cursor-pointer"
             >
               <Plus className="w-3 h-3" />
               <span>Add</span>
+            </button>
+          </div>
+
+          {/* Quick Layer Role Presets */}
+          <div className="grid grid-cols-4 gap-1">
+            {(
+              [
+                { role: 'background', label: '+ BG' },
+                { role: 'sketch', label: '+ Sketch' },
+                { role: 'paint', label: '+ Paint' },
+                { role: 'fx', label: '+ FX' },
+              ] as { role: LayerRole; label: string }[]
+            ).map((preset) => (
+              <button
+                key={preset.role}
+                disabled={layers.length >= 12}
+                onClick={() => onAddLayer(preset.role)}
+                className="py-1 rounded bg-[#141518] border border-[#272B35] hover:border-[#424756] hover:text-white disabled:opacity-30 text-[10px] font-medium text-[#9BA3B4] transition-colors cursor-pointer"
+              >
+                {preset.label}
+              </button>
+            ))}
+          </div>
+
+          {/* Import Reference Image & Video Rotoscope Buttons */}
+          <div className="grid grid-cols-2 gap-1.5">
+            <input
+              ref={refImageInputRef}
+              type="file"
+              accept="image/*"
+              onChange={(e) => {
+                const file = e.target.files?.[0];
+                if (file) onImportReferenceImage(file);
+                e.target.value = '';
+              }}
+              className="hidden"
+            />
+            <button
+              disabled={layers.length >= 12}
+              onClick={() => refImageInputRef.current?.click()}
+              title="Import a reference image onto a locked, semi-transparent layer"
+              className="flex items-center justify-center gap-1.5 py-1.5 px-2 rounded-md bg-[#16181D] border border-[#2B303C] hover:border-[#F05438]/70 hover:text-white disabled:opacity-35 text-[11px] font-medium text-[#C5CBD6] transition-colors cursor-pointer"
+            >
+              <ImagePlus className="w-3.5 h-3.5 text-[#7FB3FF]" />
+              <span>Ref Image</span>
+            </button>
+            <button
+              disabled={layers.length >= 12}
+              onClick={onOpenRotoscopeModal}
+              title="Import a video clip as frame-by-frame reference for rotoscoping"
+              className="flex items-center justify-center gap-1.5 py-1.5 px-2 rounded-md bg-[#16181D] border border-[#2B303C] hover:border-[#F05438]/70 hover:text-white disabled:opacity-35 text-[11px] font-medium text-[#C5CBD6] transition-colors cursor-pointer"
+            >
+              <Film className="w-3.5 h-3.5 text-[#F4A261]" />
+              <span>Rotoscope</span>
             </button>
           </div>
 
@@ -1020,6 +1270,16 @@ export const RightPanel: React.FC<RightPanelProps> = ({
                       className="flex-1 min-w-0 text-xs font-medium truncate"
                     >
                       {layer.name}
+                      {layer.role === 'reference' && (
+                        <span className="ml-1 text-[9px] uppercase tracking-wide text-[#9CC2FF]">
+                          ref
+                        </span>
+                      )}
+                      {layer.holdAcrossFrames && (
+                        <span className="ml-1 text-[9px] text-[#7CE5D7]">
+                          hold
+                        </span>
+                      )}
                       {kfCount > 0 && (
                         <span className="ml-1.5 text-[10px] font-mono text-[#F4A261]">
                           ◆{kfCount}
@@ -1185,6 +1445,40 @@ export const RightPanel: React.FC<RightPanelProps> = ({
                     }`}
                   >
                     {activeLayer.pixelEffect ? 'On' : 'Off'}
+                  </span>
+                </button>
+                <button
+                  onClick={() => onToggleLayerHoldAll(activeLayer.id)}
+                  title="Keep Frame 1 artwork visible across every frame automatically (ideal for static backgrounds & references)"
+                  className="flex items-center justify-between px-2 py-1.5 rounded-md bg-[#16181D] border border-[#262932] hover:border-[#363B48] text-[11px] transition-colors cursor-pointer"
+                >
+                  <span className="flex items-center gap-1 text-[#A9B1C0]">
+                    <Pin className="w-3 h-3" />
+                    <span>Hold All</span>
+                  </span>
+                  <span
+                    className={`font-mono font-medium ${
+                      activeLayer.holdAcrossFrames ? 'text-[#7CE5D7]' : 'text-[#6F7787]'
+                    }`}
+                  >
+                    {activeLayer.holdAcrossFrames ? 'On' : 'Off'}
+                  </span>
+                </button>
+                <button
+                  onClick={() => onToggleLayerExcludeExport(activeLayer.id)}
+                  title="Reference-only layers stay visible while drawing but are automatically excluded from exports"
+                  className="flex items-center justify-between px-2 py-1.5 rounded-md bg-[#16181D] border border-[#262932] hover:border-[#363B48] text-[11px] transition-colors cursor-pointer"
+                >
+                  <span className="flex items-center gap-1 text-[#A9B1C0]">
+                    <FileOutput className="w-3 h-3" />
+                    <span>Export</span>
+                  </span>
+                  <span
+                    className={`font-mono font-medium ${
+                      activeLayer.excludeFromExport ? 'text-[#9CC2FF]' : 'text-[#6EE7B7]'
+                    }`}
+                  >
+                    {activeLayer.excludeFromExport ? 'Ref' : 'Yes'}
                   </span>
                 </button>
               </div>

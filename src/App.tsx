@@ -4,7 +4,11 @@
  */
 
 import { useState, useEffect, useRef, useCallback, useMemo } from 'react';
+import { EyeOff, Pause, Play, Redo2, Undo2 } from 'lucide-react';
 import {
+  ActiveAdjustmentSession,
+  AdjustmentId,
+  AdjustmentParams,
   AnimationFrame,
   AnimationProject,
   AtmosphereEffect,
@@ -13,11 +17,14 @@ import {
   CameraTrack,
   createDefaultLighting,
   DEFAULT_ATMOSPHERE,
+  DEFAULT_EYE_COMFORT,
   DEFAULT_LINKED_SWATCHES,
   DEFAULT_PERSPECTIVE_GRID,
+  EyeComfortSettings,
   GridStyle,
   LayerKeyframe,
   LayerMeta,
+  LayerRole,
   LightingSettings,
   LightKeyframe,
   LightType,
@@ -61,6 +68,15 @@ import {
   loadTextureImage,
   renderPerspectiveTextureQuad,
 } from './utils/textureEngine';
+import { createDefaultAdjustmentParams } from './utils/adjustmentsEngine';
+import {
+  DEFAULT_SHORTCUTS,
+  loadShortcuts,
+  matchesShortcutEvent,
+  saveShortcuts,
+  ShortcutActionId,
+  ShortcutMap,
+} from './utils/shortcuts';
 import {
   createBlankProject,
   createStarterDemoProject,
@@ -79,6 +95,8 @@ import { RightPanel } from './components/RightPanel';
 import { Timeline } from './components/Timeline';
 import { ExportModal } from './components/ExportModal';
 import { ProjectsModal } from './components/ProjectsModal';
+import { ProjectSettingsModal } from './components/ProjectSettingsModal';
+import { RotoscopeModal } from './components/RotoscopeModal';
 import { ShortcutsModal } from './components/ShortcutsModal';
 import { BrushLibraryModal } from './components/BrushLibraryModal';
 import { DesktopAppModal } from './components/DesktopAppModal';
@@ -109,12 +127,16 @@ const DEFAULT_TOOL_SETTINGS: ToolSettings = {
   brushHardness: 1,
   brushSpacing: 0.15,
   brushJitter: 0,
+  strokeCorrection: false,
   vectorStrokeMode: true,
   activeTextureId: undefined,
   textureScale: 1,
   textureOpacity: 0.9,
   eraserSize: 28,
   eraserHardness: 0.9,
+  blurMode: 'gaussian',
+  blurSize: 38,
+  blurStrength: 0.65,
   bucketTolerance: 36,
   bucketUseAllLayers: true,
   bucketMultiFrame: false,
@@ -203,6 +225,10 @@ function normalizeProject(raw: AnimationProject): AnimationProject {
     symbols: raw.symbols ? [...raw.symbols] : [],
     symbolInstances: raw.symbolInstances ? [...raw.symbolInstances] : [],
     markers: raw.markers ? [...raw.markers] : [],
+    eyeComfort: raw.eyeComfort
+      ? { ...DEFAULT_EYE_COMFORT, ...raw.eyeComfort }
+      : { ...DEFAULT_EYE_COMFORT },
+    overscanEnabled: raw.overscanEnabled ?? false,
   };
 }
 
@@ -308,15 +334,139 @@ export default function App() {
   const [copiedFrame, setCopiedFrame] = useState<AnimationFrame | null>(null);
   const [hasActiveSelection, setHasActiveSelection] = useState(false);
 
-  // Modals & saved project list
+  // Modals, workspace modes & adjustable shortcuts
   const [showExport, setShowExport] = useState(false);
   const [showProjects, setShowProjects] = useState(false);
   const [projectsModalView, setProjectsModalView] = useState<'library' | 'new'>(
     'library'
   );
+  const [showProjectSettings, setShowProjectSettings] = useState(false);
+  const [showRotoscope, setShowRotoscope] = useState(false);
   const [showShortcuts, setShowShortcuts] = useState(false);
+
+  // Live Layer Adjustments session
+  const [activeAdjustment, setActiveAdjustment] =
+    useState<ActiveAdjustmentSession | null>(null);
+
+  // Resizable Studio Panel Window Sizes (persisted in localStorage)
+  const [rightPanelWidth, setRightPanelWidth] = useState<number>(() => {
+    try {
+      const saved = Number(window.localStorage.getItem('flipdesk_right_panel_w'));
+      return saved >= 220 && saved <= 520 ? saved : 272;
+    } catch {
+      return 272;
+    }
+  });
+  const [timelineHeight, setTimelineHeight] = useState<number>(() => {
+    try {
+      const saved = Number(window.localStorage.getItem('flipdesk_timeline_h'));
+      return saved >= 130 && saved <= 420 ? saved : 190;
+    } catch {
+      return 190;
+    }
+  });
+  const [activeResizer, setActiveResizer] = useState<'right' | 'timeline' | null>(
+    null
+  );
+  const resizerDragRef = useRef<{
+    type: 'right' | 'timeline';
+    startPos: number;
+    startSize: number;
+  } | null>(null);
+
+  useEffect(() => {
+    const onPointerMove = (e: PointerEvent) => {
+      const drag = resizerDragRef.current;
+      if (!drag) return;
+      if (drag.type === 'right') {
+        const nextW = Math.max(
+          220,
+          Math.min(520, Math.round(drag.startSize + (drag.startPos - e.clientX)))
+        );
+        setRightPanelWidth(nextW);
+      } else {
+        const nextH = Math.max(
+          130,
+          Math.min(420, Math.round(drag.startSize + (drag.startPos - e.clientY)))
+        );
+        setTimelineHeight(nextH);
+      }
+    };
+    const onPointerUp = () => {
+      if (!resizerDragRef.current) return;
+      resizerDragRef.current = null;
+      setActiveResizer(null);
+    };
+    window.addEventListener('pointermove', onPointerMove);
+    window.addEventListener('pointerup', onPointerUp);
+    return () => {
+      window.removeEventListener('pointermove', onPointerMove);
+      window.removeEventListener('pointerup', onPointerUp);
+    };
+  }, []);
+
+  useEffect(() => {
+    try {
+      window.localStorage.setItem('flipdesk_right_panel_w', String(rightPanelWidth));
+    } catch {
+      // ignore
+    }
+  }, [rightPanelWidth]);
+
+  useEffect(() => {
+    try {
+      window.localStorage.setItem('flipdesk_timeline_h', String(timelineHeight));
+    } catch {
+      // ignore
+    }
+  }, [timelineHeight]);
+
+  // Cancel active adjustment cleanly when switching frames, layers, or playing
+  useEffect(() => {
+    if (isPlaying && activeAdjustment) {
+      stageRef.current?.cancelActiveAdjustment();
+      setActiveAdjustment(null);
+    }
+  }, [isPlaying, activeAdjustment]);
+
+  const handleSelectAdjustment = useCallback((id: AdjustmentId) => {
+    stageRef.current?.commitPendingOverlays();
+    setIsPlaying(false);
+    setActiveAdjustment({
+      id,
+      params: createDefaultAdjustmentParams(),
+    });
+  }, []);
+
+  const handleUpdateAdjustmentParams = useCallback(
+    (patch: Partial<AdjustmentParams>) => {
+      setActiveAdjustment((prev) =>
+        prev ? { ...prev, params: { ...prev.params, ...patch } } : null
+      );
+    },
+    []
+  );
+
+  const handleResetAdjustment = useCallback(() => {
+    stageRef.current?.resetActiveAdjustment();
+    setActiveAdjustment((prev) =>
+      prev ? { ...prev, params: createDefaultAdjustmentParams() } : null
+    );
+  }, []);
+
+  const handleCancelAdjustment = useCallback(() => {
+    stageRef.current?.cancelActiveAdjustment();
+    setActiveAdjustment(null);
+  }, []);
+
+  const handleApplyAdjustment = useCallback(() => {
+    stageRef.current?.applyActiveAdjustment();
+    setActiveAdjustment(null);
+  }, []);
   const [showBrushLibrary, setShowBrushLibrary] = useState(false);
   const [showDesktopInstall, setShowDesktopInstall] = useState(false);
+  const [zenMode, setZenMode] = useState(false);
+  const [shortcuts, setShortcuts] = useState<ShortcutMap>(() => loadShortcuts());
   const [savedProjects, setSavedProjects] = useState<ProjectSummary[]>([]);
 
   // Windows Desktop / PWA install & standalone state
@@ -388,6 +538,11 @@ export default function App() {
   const perspectiveGridConfig = useMemo(
     () => project?.perspectiveGrid || DEFAULT_PERSPECTIVE_GRID,
     [project?.perspectiveGrid]
+  );
+
+  const eyeComfortSettings = useMemo(
+    () => project?.eyeComfort || DEFAULT_EYE_COMFORT,
+    [project?.eyeComfort]
   );
 
   const loadIntoWorkspace = useCallback((loaded: AnimationProject) => {
@@ -677,7 +832,8 @@ export default function App() {
       w: number,
       h: number,
       bg: string,
-      swatches?: LinkedSwatch[]
+      swatches?: LinkedSwatch[],
+      fallbackFrame0?: AnimationFrame
     ) => {
       const thumb = await generateFrameThumbnail(
         frame,
@@ -686,7 +842,8 @@ export default function App() {
         h,
         bg,
         180,
-        swatches
+        swatches,
+        fallbackFrame0
       );
       setProject((prev) => {
         if (!prev) return prev;
@@ -710,6 +867,7 @@ export default function App() {
       swatches?: LinkedSwatch[]
     ) => {
       const resolvedSwatches = swatches || proj.linkedSwatches;
+      const frame0 = proj.frames[0];
       const updatedFrames = await Promise.all(
         proj.frames.map(async (f) => ({
           ...f,
@@ -720,7 +878,8 @@ export default function App() {
             proj.height,
             nextBg,
             180,
-            resolvedSwatches
+            resolvedSwatches,
+            frame0
           ),
         }))
       );
@@ -793,7 +952,58 @@ export default function App() {
         project.width,
         project.height,
         project.backgroundColor,
-        project.linkedSwatches
+        project.linkedSwatches,
+        nextFrames[0]
+      );
+    },
+    [
+      project,
+      safeTimelineFrame,
+      currentFrameIndex,
+      pushUndoSnapshot,
+      updateFrameThumbnail,
+    ]
+  );
+
+  // Atomically commit flattened raster image and clear active layer's vector strokes (used by Eraser, Blur Brush, and Lasso Select)
+  const handleCommitRasterAndClearVectors = useCallback(
+    (layerId: string, dataUrl: string) => {
+      if (!project) return;
+      pushUndoSnapshot(project, safeTimelineFrame);
+
+      const targetFrame = project.frames[currentFrameIndex];
+      if (!targetFrame) return;
+
+      const updatedFrame: AnimationFrame = {
+        ...targetFrame,
+        layers: {
+          ...targetFrame.layers,
+          [layerId]: dataUrl,
+        },
+        vectorStrokes: targetFrame.vectorStrokes?.filter(
+          (s) => s.layerId !== layerId
+        ),
+      };
+
+      const nextFrames = project.frames.map((f, idx) =>
+        idx === currentFrameIndex ? updatedFrame : f
+      );
+
+      setProject({
+        ...project,
+        frames: nextFrames,
+        updatedAt: Date.now(),
+      });
+
+      updateFrameThumbnail(
+        updatedFrame.id,
+        updatedFrame,
+        project.layers,
+        project.width,
+        project.height,
+        project.backgroundColor,
+        project.linkedSwatches,
+        nextFrames[0]
       );
     },
     [
@@ -1106,6 +1316,56 @@ export default function App() {
     updateFrameThumbnail,
   ]);
 
+  // Clear the entire canvas of the current frame (all unlocked layers & vector strokes)
+  const handleClearCurrentFrame = useCallback(() => {
+    if (!project) return;
+    const targetFrame = project.frames[currentFrameIndex];
+    if (!targetFrame) return;
+
+    const unlockedLayerIds = new Set(
+      project.layers.filter((l) => !l.locked).map((l) => l.id)
+    );
+    if (unlockedLayerIds.size === 0) return;
+
+    pushUndoSnapshot(project, safeTimelineFrame);
+    const nextLayerImages: Record<string, string> = { ...targetFrame.layers };
+    unlockedLayerIds.forEach((lid) => {
+      nextLayerImages[lid] = '';
+    });
+
+    const updatedFrame: AnimationFrame = {
+      ...targetFrame,
+      layers: nextLayerImages,
+      vectorStrokes: targetFrame.vectorStrokes?.filter(
+        (s) => !unlockedLayerIds.has(s.layerId)
+      ),
+    };
+
+    const nextFrames = project.frames.map((f, idx) =>
+      idx === currentFrameIndex ? updatedFrame : f
+    );
+    setProject({
+      ...project,
+      frames: nextFrames,
+      updatedAt: Date.now(),
+    });
+    updateFrameThumbnail(
+      updatedFrame.id,
+      updatedFrame,
+      project.layers,
+      project.width,
+      project.height,
+      project.backgroundColor,
+      project.linkedSwatches
+    );
+  }, [
+    project,
+    currentFrameIndex,
+    safeTimelineFrame,
+    pushUndoSnapshot,
+    updateFrameThumbnail,
+  ]);
+
   // Standard Color change (unlinks activeSwatchId)
   const handleChangeColor = useCallback((hex: string) => {
     const normalized = hex.toUpperCase();
@@ -1348,21 +1608,383 @@ export default function App() {
     [project, safeTimelineFrame, pushUndoSnapshot]
   );
 
-  // Layer operations
-  const handleAddLayer = useCallback(() => {
-    if (!project || project.layers.length >= 5) return;
-    pushUndoSnapshot(project, safeTimelineFrame);
-    const newLayer: LayerMeta = {
-      id: makeId('layer'),
-      name: `Layer ${project.layers.length + 1}`,
-      visible: true,
-      locked: false,
-      opacity: 1,
-    };
-    const nextLayers = [...project.layers, newLayer];
-    setProject({ ...project, layers: nextLayers, updatedAt: Date.now() });
-    setActiveLayerId(newLayer.id);
-  }, [project, safeTimelineFrame, pushUndoSnapshot]);
+  // Layer operations (up to 12 layers with role presets, static hold, and reference import)
+  const handleAddLayer = useCallback(
+    (role: LayerRole = 'paint') => {
+      if (!project || project.layers.length >= 12) return;
+      pushUndoSnapshot(project, safeTimelineFrame);
+
+      const roleDefaults: Record<
+        LayerRole,
+        {
+          name: string;
+          opacity: number;
+          zDepth: number;
+          holdAcrossFrames: boolean;
+          excludeFromExport: boolean;
+          insertBottom: boolean;
+        }
+      > = {
+        background: {
+          name: 'Background',
+          opacity: 1,
+          zDepth: -45,
+          holdAcrossFrames: true,
+          excludeFromExport: false,
+          insertBottom: true,
+        },
+        sketch: {
+          name: 'Sketch',
+          opacity: 0.65,
+          zDepth: 0,
+          holdAcrossFrames: false,
+          excludeFromExport: false,
+          insertBottom: false,
+        },
+        lineart: {
+          name: 'Lineart',
+          opacity: 1,
+          zDepth: 0,
+          holdAcrossFrames: false,
+          excludeFromExport: false,
+          insertBottom: false,
+        },
+        paint: {
+          name: `Paint ${project.layers.length + 1}`,
+          opacity: 1,
+          zDepth: 0,
+          holdAcrossFrames: false,
+          excludeFromExport: false,
+          insertBottom: false,
+        },
+        fx: {
+          name: 'FX & Glow',
+          opacity: 0.9,
+          zDepth: 25,
+          holdAcrossFrames: false,
+          excludeFromExport: false,
+          insertBottom: false,
+        },
+        reference: {
+          name: 'Reference',
+          opacity: 0.45,
+          zDepth: 0,
+          holdAcrossFrames: true,
+          excludeFromExport: true,
+          insertBottom: true,
+        },
+      };
+
+      const cfg = roleDefaults[role];
+      const newLayer: LayerMeta = {
+        id: makeId('layer'),
+        name: cfg.name,
+        visible: true,
+        locked: false,
+        opacity: cfg.opacity,
+        role,
+        zDepth: cfg.zDepth,
+        holdAcrossFrames: cfg.holdAcrossFrames,
+        excludeFromExport: cfg.excludeFromExport,
+      };
+      const nextLayers = cfg.insertBottom
+        ? [newLayer, ...project.layers]
+        : [...project.layers, newLayer];
+      setProject({ ...project, layers: nextLayers, updatedAt: Date.now() });
+      setActiveLayerId(newLayer.id);
+    },
+    [project, safeTimelineFrame, pushUndoSnapshot]
+  );
+
+  const handleToggleLayerHoldAll = useCallback(
+    (layerId: string) => {
+      if (!project) return;
+      const nextLayers = project.layers.map((l) =>
+        l.id === layerId ? { ...l, holdAcrossFrames: !l.holdAcrossFrames } : l
+      );
+      const updated = { ...project, layers: nextLayers, updatedAt: Date.now() };
+      setProject(updated);
+      regenerateAllThumbnails(updated, nextLayers, updated.backgroundColor);
+    },
+    [project, regenerateAllThumbnails]
+  );
+
+  const handleToggleLayerExcludeExport = useCallback(
+    (layerId: string) => {
+      if (!project) return;
+      const nextLayers = project.layers.map((l) =>
+        l.id === layerId ? { ...l, excludeFromExport: !l.excludeFromExport } : l
+      );
+      setProject({ ...project, layers: nextLayers, updatedAt: Date.now() });
+    },
+    [project]
+  );
+
+  const handleImportReferenceImage = useCallback(
+    async (file: File) => {
+      if (!project || project.layers.length >= 12) return;
+      try {
+        const objectUrl = URL.createObjectURL(file);
+        const img = await loadImage(objectUrl);
+        URL.revokeObjectURL(objectUrl);
+
+        const canvas = document.createElement('canvas');
+        canvas.width = project.width;
+        canvas.height = project.height;
+        const ctx = canvas.getContext('2d');
+        if (!ctx) return;
+
+        const scale = Math.min(
+          project.width / Math.max(1, img.naturalWidth),
+          project.height / Math.max(1, img.naturalHeight)
+        );
+        const dw = img.naturalWidth * scale;
+        const dh = img.naturalHeight * scale;
+        ctx.drawImage(
+          img,
+          (project.width - dw) / 2,
+          (project.height - dh) / 2,
+          dw,
+          dh
+        );
+        const dataUrl = canvas.toDataURL('image/png');
+
+        pushUndoSnapshot(project, safeTimelineFrame);
+        const baseName = file.name.replace(/\.[^.]+$/, '').slice(0, 18) || 'Image';
+        const refLayer: LayerMeta = {
+          id: makeId('ref'),
+          name: `Ref: ${baseName}`,
+          visible: true,
+          locked: true,
+          opacity: 0.45,
+          role: 'reference',
+          holdAcrossFrames: true,
+          excludeFromExport: true,
+          receiveLighting: false,
+        };
+
+        const nextLayers = [refLayer, ...project.layers];
+        const nextFrames = project.frames.map((f, idx) =>
+          idx === 0
+            ? { ...f, layers: { ...f.layers, [refLayer.id]: dataUrl } }
+            : f
+        );
+        const updated = {
+          ...project,
+          layers: nextLayers,
+          frames: nextFrames,
+          updatedAt: Date.now(),
+        };
+        setProject(updated);
+        regenerateAllThumbnails(updated, nextLayers, updated.backgroundColor);
+      } catch {
+        // Ignore invalid image files gracefully
+      }
+    },
+    [project, safeTimelineFrame, pushUndoSnapshot, regenerateAllThumbnails]
+  );
+
+  const handleImportVideoFrames = useCallback(
+    async (opts: {
+      layerName: string;
+      frameDataUrls: string[];
+      opacity: number;
+    }) => {
+      if (!project || project.layers.length >= 12 || opts.frameDataUrls.length === 0) {
+        return;
+      }
+      pushUndoSnapshot(project, safeTimelineFrame);
+
+      const refLayer: LayerMeta = {
+        id: makeId('roto'),
+        name: opts.layerName,
+        visible: true,
+        locked: true,
+        opacity: opts.opacity,
+        role: 'reference',
+        holdAcrossFrames: false,
+        excludeFromExport: true,
+        receiveLighting: false,
+      };
+
+      const targetLen = Math.max(project.frames.length, opts.frameDataUrls.length);
+      const nextFrames: AnimationFrame[] = [];
+      for (let i = 0; i < targetLen; i++) {
+        const existing = project.frames[i];
+        const refImg = opts.frameDataUrls[i];
+        if (existing) {
+          nextFrames.push(
+            refImg
+              ? {
+                  ...existing,
+                  hold: 1,
+                  layers: { ...existing.layers, [refLayer.id]: refImg },
+                }
+              : existing
+          );
+        } else {
+          nextFrames.push({
+            id: makeId('frame'),
+            hold: 1,
+            layers: refImg ? { [refLayer.id]: refImg } : {},
+          });
+        }
+      }
+
+      const nextLayers = [refLayer, ...project.layers];
+      const updated = {
+        ...project,
+        layers: nextLayers,
+        frames: nextFrames,
+        updatedAt: Date.now(),
+      };
+      setProject(updated);
+      regenerateAllThumbnails(updated, nextLayers, updated.backgroundColor);
+    },
+    [project, safeTimelineFrame, pushUndoSnapshot, regenerateAllThumbnails]
+  );
+
+  const handleUpdateEyeComfort = useCallback(
+    (patch: Partial<EyeComfortSettings>) => {
+      setProject((prev) => {
+        if (!prev) return prev;
+        const cur = prev.eyeComfort || DEFAULT_EYE_COMFORT;
+        return {
+          ...prev,
+          eyeComfort: { ...cur, ...patch },
+          updatedAt: Date.now(),
+        };
+      });
+    },
+    []
+  );
+
+  const handleToggleOverscan = useCallback(() => {
+    setProject((prev) => {
+      if (!prev) return prev;
+      const nextOverscan = !prev.overscanEnabled;
+      if (nextOverscan) {
+        setZoom((z) =>
+          Math.min(z, computeFitZoom(prev.width * 1.45, prev.height * 1.45))
+        );
+      } else {
+        setZoom(computeFitZoom(prev.width, prev.height));
+      }
+      return {
+        ...prev,
+        overscanEnabled: nextOverscan,
+        updatedAt: Date.now(),
+      };
+    });
+  }, []);
+
+  const handleApplyProjectSettings = useCallback(
+    async (opts: {
+      name: string;
+      width: number;
+      height: number;
+      fps: number;
+      backgroundColor: string;
+      overscanEnabled: boolean;
+      resizeMode: 'center' | 'scale';
+    }) => {
+      if (!project) return;
+      stageRef.current?.commitPendingOverlays();
+      pushUndoSnapshot(project, safeTimelineFrame);
+
+      const sizeChanged =
+        opts.width !== project.width || opts.height !== project.height;
+      let nextFrames = project.frames;
+
+      if (sizeChanged) {
+        const dx = (opts.width - project.width) / 2;
+        const dy = (opts.height - project.height) / 2;
+        const sx = opts.width / project.width;
+        const sy = opts.height / project.height;
+
+        nextFrames = await Promise.all(
+          project.frames.map(async (frame) => {
+            const resizedLayers: Record<string, string> = {};
+            for (const [layerId, url] of Object.entries(frame.layers)) {
+              if (!url) continue;
+              try {
+                const img = await loadImage(url);
+                const c = document.createElement('canvas');
+                c.width = opts.width;
+                c.height = opts.height;
+                const ctx = c.getContext('2d')!;
+                if (opts.resizeMode === 'scale') {
+                  ctx.drawImage(img, 0, 0, opts.width, opts.height);
+                } else {
+                  ctx.drawImage(
+                    img,
+                    (opts.width - img.naturalWidth) / 2,
+                    (opts.height - img.naturalHeight) / 2
+                  );
+                }
+                resizedLayers[layerId] = c.toDataURL('image/png');
+              } catch {
+                resizedLayers[layerId] = url;
+              }
+            }
+
+            const resizedVectors = frame.vectorStrokes?.map((s) => ({
+              ...s,
+              points: s.points.map((pt) =>
+                opts.resizeMode === 'scale'
+                  ? { ...pt, x: pt.x * sx, y: pt.y * sy }
+                  : { ...pt, x: pt.x + dx, y: pt.y + dy }
+              ),
+            }));
+
+            return {
+              ...frame,
+              layers: resizedLayers,
+              vectorStrokes: resizedVectors,
+            };
+          })
+        );
+      }
+
+      const updated: AnimationProject = {
+        ...project,
+        name: opts.name,
+        width: opts.width,
+        height: opts.height,
+        fps: opts.fps,
+        backgroundColor: opts.backgroundColor,
+        overscanEnabled: opts.overscanEnabled,
+        frames: nextFrames,
+        updatedAt: Date.now(),
+      };
+      setProject(updated);
+      setPan({ x: 0, y: 0 });
+      setZoom(
+        opts.overscanEnabled
+          ? computeFitZoom(opts.width * 1.45, opts.height * 1.45)
+          : computeFitZoom(opts.width, opts.height)
+      );
+      regenerateAllThumbnails(updated, updated.layers, updated.backgroundColor);
+    },
+    [project, safeTimelineFrame, pushUndoSnapshot, regenerateAllThumbnails]
+  );
+
+  const handleChangeShortcut = useCallback(
+    (action: ShortcutActionId, binding: string) => {
+      setShortcuts((prev) => {
+        const next = { ...prev, [action]: binding };
+        saveShortcuts(next);
+        return next;
+      });
+    },
+    []
+  );
+
+  const handleResetShortcuts = useCallback(() => {
+    const fresh = { ...DEFAULT_SHORTCUTS };
+    saveShortcuts(fresh);
+    setShortcuts(fresh);
+  }, []);
 
   const handleDeleteLayer = useCallback(
     (layerId: string) => {
@@ -2344,6 +2966,8 @@ export default function App() {
       if (
         showExport ||
         showProjects ||
+        showProjectSettings ||
+        showRotoscope ||
         showShortcuts ||
         showBrushLibrary ||
         showDesktopInstall
@@ -2351,10 +2975,30 @@ export default function App() {
         if (e.key === 'Escape') {
           setShowExport(false);
           setShowProjects(false);
+          setShowProjectSettings(false);
+          setShowRotoscope(false);
           setShowShortcuts(false);
           setShowBrushLibrary(false);
           setShowDesktopInstall(false);
         }
+        return;
+      }
+
+      if (activeAdjustment) {
+        if (e.key === 'Escape') {
+          e.preventDefault();
+          handleCancelAdjustment();
+          return;
+        }
+        if (e.key === 'Enter') {
+          e.preventDefault();
+          handleApplyAdjustment();
+          return;
+        }
+      }
+
+      if (e.key === 'Escape' && zenMode) {
+        setZenMode(false);
         return;
       }
 
@@ -2368,22 +3012,22 @@ export default function App() {
 
       const key = e.key.toLowerCase();
 
-      if (key === 'b') setActiveTool('brush');
-      else if (key === 'e') setActiveTool('eraser');
-      else if (key === 'g') setActiveTool('bucket');
-      else if (key === 'l') setActiveTool('shape');
-      else if (key === 'v') setActiveTool('select');
-      else if (key === 'i') setActiveTool('eyedropper');
-      else if (key === 't') setActiveTool('text');
-      else if (key === 'h') setActiveTool('pan');
-      else if (key === 'o') {
+      if (matchesShortcutEvent(e, shortcuts['tool.brush'])) setActiveTool('brush');
+      else if (matchesShortcutEvent(e, shortcuts['tool.eraser'])) setActiveTool('eraser');
+      else if (matchesShortcutEvent(e, shortcuts['tool.blur'])) setActiveTool('blur');
+      else if (matchesShortcutEvent(e, shortcuts['tool.bucket'])) setActiveTool('bucket');
+      else if (matchesShortcutEvent(e, shortcuts['tool.shape'])) setActiveTool('shape');
+      else if (matchesShortcutEvent(e, shortcuts['tool.select'])) setActiveTool('select');
+      else if (matchesShortcutEvent(e, shortcuts['tool.eyedropper'])) setActiveTool('eyedropper');
+      else if (matchesShortcutEvent(e, shortcuts['tool.text'])) setActiveTool('text');
+      else if (matchesShortcutEvent(e, shortcuts['tool.pan'])) setActiveTool('pan');
+      else if (matchesShortcutEvent(e, shortcuts['view.onionSkin'])) {
         setOnionSkin((prev) => ({ ...prev, enabled: !prev.enabled }));
-      } else if (key === 'n') {
+      } else if (matchesShortcutEvent(e, shortcuts['timeline.addFrame'])) {
         handleAddFrame();
-      } else if (key === 'd') {
+      } else if (matchesShortcutEvent(e, shortcuts['timeline.duplicateFrame'])) {
         handleDuplicateFrame();
-      } else if (key === 'k' && activeLayer) {
-        // Quick-drop / stamp layer keyframe at current timeline frame
+      } else if (matchesShortcutEvent(e, shortcuts['timeline.addKeyframe']) && activeLayer) {
         const curTf = evaluateLayerTransform(
           activeLayer.keyframes,
           activeLayer.opacity,
@@ -2401,41 +3045,60 @@ export default function App() {
           opacity: curTf.opacity,
           easing: existingKf?.easing || 'easeInOut',
         });
-      } else if (key === 'm') {
-        // Quick-drop timestamp marker at current timeline frame
+      } else if (matchesShortcutEvent(e, shortcuts['timeline.addMarker'])) {
         handleAddMarker(`Beat ${safeTimelineFrame + 1}`, '#F05438');
-      } else if (key === ',' || e.key === 'ArrowLeft') {
+      } else if (matchesShortcutEvent(e, shortcuts['view.zenMode'])) {
+        setZenMode((v) => !v);
+      } else if (matchesShortcutEvent(e, shortcuts['view.overscan'])) {
+        handleToggleOverscan();
+      } else if (
+        matchesShortcutEvent(e, shortcuts['timeline.prevFrame']) ||
+        e.key === 'ArrowLeft'
+      ) {
         e.preventDefault();
         handleSelectTimelineFrame(Math.max(0, safeTimelineFrame - 1), true);
-      } else if (key === '.' || e.key === 'ArrowRight') {
+      } else if (
+        matchesShortcutEvent(e, shortcuts['timeline.nextFrame']) ||
+        e.key === 'ArrowRight'
+      ) {
         e.preventDefault();
         handleSelectTimelineFrame(
           Math.min(totalExposureFrames - 1, safeTimelineFrame + 1),
           true
         );
-      } else if (key === '[') {
+      } else if (matchesShortcutEvent(e, shortcuts['brush.smaller'])) {
         setToolSettings((s) =>
           activeTool === 'eraser'
             ? { ...s, eraserSize: Math.max(4, s.eraserSize - 4) }
-            : { ...s, brushSize: Math.max(1, s.brushSize - 2) }
+            : activeTool === 'blur'
+              ? { ...s, blurSize: Math.max(10, s.blurSize - 4) }
+              : { ...s, brushSize: Math.max(1, s.brushSize - 2) }
         );
-      } else if (key === ']') {
+      } else if (matchesShortcutEvent(e, shortcuts['brush.larger'])) {
         setToolSettings((s) =>
           activeTool === 'eraser'
             ? { ...s, eraserSize: Math.min(120, s.eraserSize + 4) }
-            : { ...s, brushSize: Math.min(80, s.brushSize + 2) }
+            : activeTool === 'blur'
+              ? { ...s, blurSize: Math.min(140, s.blurSize + 4) }
+              : { ...s, brushSize: Math.min(80, s.brushSize + 2) }
         );
-      } else if (key === '0') {
+      } else if (matchesShortcutEvent(e, shortcuts['view.resetZoom'])) {
         handleResetZoom();
-      } else if (key === '=' || key === '+') {
+      } else if (matchesShortcutEvent(e, shortcuts['view.zoomIn']) || key === '+') {
         setZoom((z) => Math.min(4, z * 1.15));
-      } else if (key === '-') {
+      } else if (matchesShortcutEvent(e, shortcuts['view.zoomOut'])) {
         setZoom((z) => Math.max(0.2, z / 1.15));
       } else if (e.key === '?') {
         setShowShortcuts(true);
       } else if (e.key === 'Delete' || e.key === 'Backspace') {
         if (hasActiveSelection) {
           stageRef.current?.performSelectionAction('delete');
+        } else if (
+          e.key === 'Delete' &&
+          !(activeTool === 'select' && toolSettings.selectMode === 'nodes')
+        ) {
+          e.preventDefault();
+          handleClearCurrentFrame();
         }
       } else if (e.key === 'Enter' && hasActiveSelection) {
         stageRef.current?.performSelectionAction('commit');
@@ -2464,23 +3127,33 @@ export default function App() {
     };
   }, [
     activeTool,
+    toolSettings.selectMode,
     activeLayer,
+    shortcuts,
+    zenMode,
     safeTimelineFrame,
     totalExposureFrames,
     handleAddFrame,
     handleDuplicateFrame,
     handleUpsertLayerKeyframe,
     handleAddMarker,
+    handleToggleOverscan,
     handleSelectTimelineFrame,
+    handleClearCurrentFrame,
     handleRedo,
     handleResetZoom,
     handleUndo,
     hasActiveSelection,
     showExport,
     showProjects,
+    showProjectSettings,
+    showRotoscope,
     showShortcuts,
     showBrushLibrary,
     showDesktopInstall,
+    activeAdjustment,
+    handleCancelAdjustment,
+    handleApplyAdjustment,
   ]);
 
   if (!project) {
@@ -2494,69 +3167,85 @@ export default function App() {
   }
 
   return (
-    <div className="h-screen w-screen bg-[#141518] text-[#EEF0F4] flex flex-col overflow-hidden">
-      {/* Top Studio Bar */}
-      <TopBar
-        projectName={project.name}
-        onRenameProject={(name) =>
-          setProject({ ...project, name, updatedAt: Date.now() })
-        }
-        canUndo={undoStack.length > 0}
-        canRedo={redoStack.length > 0}
-        onUndo={handleUndo}
-        onRedo={handleRedo}
-        zoom={zoom}
-        onZoomIn={() => setZoom((z) => Math.min(4, z * 1.15))}
-        onZoomOut={() => setZoom((z) => Math.max(0.2, z / 1.15))}
-        onResetZoom={handleResetZoom}
-        gridStyle={gridStyle}
-        onChangeGridStyle={setGridStyle}
-        onionSkin={onionSkin}
-        onChangeOnionSkin={setOnionSkin}
-        onOpenProjects={() => {
-          setIsPlaying(false);
-          setProjectsModalView('library');
-          setShowProjects(true);
-        }}
-        onNewProject={() => {
-          stageRef.current?.commitPendingOverlays();
-          setIsPlaying(false);
-          setProjectsModalView('new');
-          setShowProjects(true);
-        }}
-        onOpenExport={() => {
-          stageRef.current?.commitPendingOverlays();
-          setIsPlaying(false);
-          setShowExport(true);
-        }}
-        onOpenShortcuts={() => setShowShortcuts(true)}
-        isDesktopInstalled={pwa.isInstalled}
-        isPWAInstallable={pwa.isInstallable}
-        onClickInstallDesktop={() => {
-          setIsPlaying(false);
-          if (pwa.isInstallable) {
-            pwa.install();
-          } else {
-            setShowDesktopInstall(true);
+    <div className="h-screen w-screen bg-[#141518] text-[#EEF0F4] flex flex-col overflow-hidden relative">
+      {/* Top Studio Bar (Hidden in Zen Mode) */}
+      {!zenMode && (
+        <TopBar
+          projectName={project.name}
+          onRenameProject={(name) =>
+            setProject({ ...project, name, updatedAt: Date.now() })
           }
-        }}
-      />
+          canUndo={undoStack.length > 0}
+          canRedo={redoStack.length > 0}
+          onUndo={handleUndo}
+          onRedo={handleRedo}
+          zoom={zoom}
+          onZoomIn={() => setZoom((z) => Math.min(4, z * 1.15))}
+          onZoomOut={() => setZoom((z) => Math.max(0.2, z / 1.15))}
+          onResetZoom={handleResetZoom}
+          gridStyle={gridStyle}
+          onChangeGridStyle={setGridStyle}
+          onionSkin={onionSkin}
+          onChangeOnionSkin={setOnionSkin}
+          overscanEnabled={Boolean(project.overscanEnabled)}
+          onToggleOverscan={handleToggleOverscan}
+          activeAdjustmentId={activeAdjustment?.id ?? null}
+          onSelectAdjustment={handleSelectAdjustment}
+          zenMode={zenMode}
+          onToggleZenMode={() => setZenMode((v) => !v)}
+          onOpenProjectSettings={() => {
+            stageRef.current?.commitPendingOverlays();
+            setIsPlaying(false);
+            setShowProjectSettings(true);
+          }}
+          onOpenProjects={() => {
+            setIsPlaying(false);
+            setProjectsModalView('library');
+            setShowProjects(true);
+          }}
+          onNewProject={() => {
+            stageRef.current?.commitPendingOverlays();
+            setIsPlaying(false);
+            setProjectsModalView('new');
+            setShowProjects(true);
+          }}
+          onOpenExport={() => {
+            stageRef.current?.commitPendingOverlays();
+            setIsPlaying(false);
+            setShowExport(true);
+          }}
+          onOpenShortcuts={() => setShowShortcuts(true)}
+          isDesktopInstalled={pwa.isInstalled}
+          isPWAInstallable={pwa.isInstallable}
+          onClickInstallDesktop={() => {
+            setIsPlaying(false);
+            if (pwa.isInstallable) {
+              pwa.install();
+            } else {
+              setShowDesktopInstall(true);
+            }
+          }}
+        />
+      )}
 
       {/* Middle Workspace: Left Tool Rail + Center Canvas Stage + Right Properties/Layers */}
       <div className="flex-1 min-h-0 flex overflow-hidden">
-        <ToolRail
-          activeTool={activeTool}
-          onSelectTool={(t) => {
-            setIsPlaying(false);
-            if (t === 'brush' && activeTool === 'brush') {
-              setShowBrushLibrary((v) => !v);
-            } else {
-              setActiveTool(t);
-            }
-          }}
-          activeColor={activeColor}
-          onClearActiveLayer={handleClearActiveLayer}
-        />
+        {!zenMode && (
+          <ToolRail
+            activeTool={activeTool}
+            onSelectTool={(t) => {
+              setIsPlaying(false);
+              if (t === 'brush' && activeTool === 'brush') {
+                setShowBrushLibrary((v) => !v);
+              } else {
+                setActiveTool(t);
+              }
+            }}
+            activeColor={activeColor}
+            onClearActiveLayer={handleClearActiveLayer}
+            shortcuts={shortcuts}
+          />
+        )}
 
         <CanvasStage
           ref={stageRef}
@@ -2564,6 +3253,8 @@ export default function App() {
           height={project.height}
           fps={project.fps}
           backgroundColor={project.backgroundColor}
+          eyeComfort={eyeComfortSettings}
+          overscanEnabled={Boolean(project.overscanEnabled)}
           layers={project.layers}
           activeLayerId={activeLayerId}
           frames={project.frames}
@@ -2595,6 +3286,7 @@ export default function App() {
             setPan(nextPan);
           }}
           onCommitLayerImage={handleCommitLayerImage}
+          onCommitRasterAndClearVectors={handleCommitRasterAndClearVectors}
           onAddVectorStroke={handleAddVectorStroke}
           onUpdateVectorStroke={handleUpdateVectorStroke}
           onDeleteVectorStroke={handleDeleteVectorStroke}
@@ -2611,125 +3303,252 @@ export default function App() {
             setActiveTool('brush');
           }}
           onSelectionStateChange={setHasActiveSelection}
+          activeAdjustment={activeAdjustment}
+          onUpdateAdjustmentParams={handleUpdateAdjustmentParams}
+          onResetAdjustment={handleResetAdjustment}
+          onCancelAdjustment={handleCancelAdjustment}
+          onApplyAdjustment={handleApplyAdjustment}
         />
 
-        <RightPanel
-          activeTool={activeTool}
-          toolSettings={toolSettings}
-          onUpdateToolSettings={(patch) =>
-            setToolSettings((prev) => ({ ...prev, ...patch }))
-          }
-          totalCelFrames={project.frames.length}
-          textures={allTextures}
-          activeColor={activeColor}
-          activeSwatchId={activeSwatchId}
-          linkedSwatches={linkedSwatches}
-          recentColors={recentColors}
-          onChangeColor={handleChangeColor}
-          onSelectLinkedSwatch={handleSelectLinkedSwatch}
-          onUpdateLinkedSwatchHex={handleUpdateLinkedSwatchHex}
-          onAddLinkedSwatch={handleAddLinkedSwatch}
-          backgroundColor={project.backgroundColor}
-          onChangeBackgroundColor={handleChangeBackgroundColor}
-          layers={project.layers}
-          activeLayerId={activeLayerId}
-          onSelectLayer={setActiveLayerId}
-          onAddLayer={handleAddLayer}
-          onDeleteLayer={handleDeleteLayer}
-          onToggleLayerVisibility={handleToggleLayerVisibility}
-          onToggleLayerLock={handleToggleLayerLock}
-          onChangeLayerOpacity={handleChangeLayerOpacity}
-          onChangeLayerZDepth={handleChangeLayerZDepth}
-          onToggleLayerLighting={handleToggleLayerLighting}
-          onToggleLayerPixelEffect={handleToggleLayerPixelEffect}
-          onMoveLayer={handleMoveLayer}
-          onRenameLayer={handleRenameLayer}
-          onOpenBrushLibrary={() => {
-            setIsPlaying(false);
-            setShowBrushLibrary(true);
-          }}
-          hasActiveSelection={hasActiveSelection}
-          onSelectionAction={(action) =>
-            stageRef.current?.performSelectionAction(action)
-          }
-        />
+        {/* Draggable Vertical Splitter for Right Inspector Window */}
+        {!zenMode && (
+          <div
+            role="separator"
+            aria-orientation="vertical"
+            aria-label="Resize inspector panel"
+            title="Drag to resize panel width · Double-click to reset"
+            onPointerDown={(e) => {
+              e.preventDefault();
+              resizerDragRef.current = {
+                type: 'right',
+                startPos: e.clientX,
+                startSize: rightPanelWidth,
+              };
+              setActiveResizer('right');
+            }}
+            onDoubleClick={() => setRightPanelWidth(272)}
+            className={`w-1.5 shrink-0 cursor-col-resize transition-colors z-30 ${
+              activeResizer === 'right'
+                ? 'bg-[#F05438]'
+                : 'bg-transparent hover:bg-[#F05438]/60'
+            }`}
+          />
+        )}
+
+        {!zenMode && (
+          <RightPanel
+            width={rightPanelWidth}
+            activeTool={activeTool}
+            toolSettings={toolSettings}
+            onUpdateToolSettings={(patch) =>
+              setToolSettings((prev) => ({ ...prev, ...patch }))
+            }
+            totalCelFrames={project.frames.length}
+            textures={allTextures}
+            activeColor={activeColor}
+            activeSwatchId={activeSwatchId}
+            linkedSwatches={linkedSwatches}
+            recentColors={recentColors}
+            onChangeColor={handleChangeColor}
+            onSelectLinkedSwatch={handleSelectLinkedSwatch}
+            onUpdateLinkedSwatchHex={handleUpdateLinkedSwatchHex}
+            onAddLinkedSwatch={handleAddLinkedSwatch}
+            backgroundColor={project.backgroundColor}
+            onChangeBackgroundColor={handleChangeBackgroundColor}
+            eyeComfort={eyeComfortSettings}
+            onUpdateEyeComfort={handleUpdateEyeComfort}
+            layers={project.layers}
+            activeLayerId={activeLayerId}
+            onSelectLayer={setActiveLayerId}
+            onAddLayer={handleAddLayer}
+            onImportReferenceImage={handleImportReferenceImage}
+            onOpenRotoscopeModal={() => {
+              setIsPlaying(false);
+              setShowRotoscope(true);
+            }}
+            onDeleteLayer={handleDeleteLayer}
+            onToggleLayerVisibility={handleToggleLayerVisibility}
+            onToggleLayerLock={handleToggleLayerLock}
+            onToggleLayerHoldAll={handleToggleLayerHoldAll}
+            onToggleLayerExcludeExport={handleToggleLayerExcludeExport}
+            onChangeLayerOpacity={handleChangeLayerOpacity}
+            onChangeLayerZDepth={handleChangeLayerZDepth}
+            onToggleLayerLighting={handleToggleLayerLighting}
+            onToggleLayerPixelEffect={handleToggleLayerPixelEffect}
+            onMoveLayer={handleMoveLayer}
+            onRenameLayer={handleRenameLayer}
+            onOpenBrushLibrary={() => {
+              setIsPlaying(false);
+              setShowBrushLibrary(true);
+            }}
+            hasActiveSelection={hasActiveSelection}
+            onSelectionAction={(action) =>
+              stageRef.current?.performSelectionAction(action)
+            }
+          />
+        )}
       </div>
 
-      {/* Collapsible Bottom Studio Dock: Frames · 2.5D Cam · Lights · Textures · FX · Symbols · Audio */}
-      <Timeline
-        frames={project.frames}
-        currentFrameIndex={currentFrameIndex}
-        timelineFrame={safeTimelineFrame}
-        totalExposureFrames={totalExposureFrames}
-        fps={project.fps}
-        isPlaying={isPlaying}
-        isLooping={isLooping}
-        hasCopiedFrame={copiedFrame !== null}
-        aspectRatio={project.width / project.height}
-        activeLayer={activeLayer}
-        camera={cameraTrack}
-        lighting={lightingSettings}
-        selectedLightId={selectedLightId}
-        textures={allTextures}
-        activeTextureId={toolSettings.activeTextureId}
-        perspectiveProjection={perspectiveProjection}
-        atmosphere={atmosphereEffects}
-        symbols={project.symbols || []}
-        symbolInstances={project.symbolInstances || []}
-        selectedSymbolInstanceId={selectedSymbolInstanceId}
-        audioTrack={project.audioTrack}
-        markers={project.markers || []}
-        onSelectTimelineFrame={handleSelectTimelineFrame}
-        onSelectCelFrame={handleSelectCelFrame}
-        onSetFrameHold={handleSetFrameHold}
-        onTogglePlay={() => {
-          stageRef.current?.commitPendingOverlays();
-          setIsPlaying((p) => !p);
-        }}
-        onToggleLoop={() => setIsLooping((l) => !l)}
-        onChangeFps={(fps) =>
-          setProject({ ...project, fps, updatedAt: Date.now() })
-        }
-        onAddFrame={handleAddFrame}
-        onDuplicateFrame={handleDuplicateFrame}
-        onCopyFrame={handleCopyFrame}
-        onPasteFrame={handlePasteFrame}
-        onDeleteFrame={handleDeleteFrame}
-        onMoveFrame={handleMoveFrame}
-        onUpsertLayerKeyframe={handleUpsertLayerKeyframe}
-        onDeleteLayerKeyframe={handleDeleteLayerKeyframe}
-        onToggleCameraEnabled={handleToggleCameraEnabled}
-        onUpdateCameraSettings={handleUpdateCameraSettings}
-        onUpsertCameraKeyframe={handleUpsertCameraKeyframe}
-        onDeleteCameraKeyframe={handleDeleteCameraKeyframe}
-        onUpdateLighting={handleUpdateLighting}
-        onAddLight={handleAddLight}
-        onSelectLight={setSelectedLightId}
-        onUpdateLight={handleUpdateLight}
-        onDeleteLight={handleDeleteLight}
-        onUpsertLightKeyframe={handleUpsertLightKeyframe}
-        onDeleteLightKeyframe={handleDeleteLightKeyframe}
-        onImportTextureFile={handleImportTextureFile}
-        onSelectTextureBrush={handleSelectTextureBrush}
-        onFillLayerWithTexture={handleFillLayerWithTexture}
-        onStartPerspectiveProjection={handleStartPerspectiveProjection}
-        onUpdatePerspectiveProjection={handleUpdatePerspectiveProjection}
-        onStampPerspectiveProjection={handleStampPerspectiveProjection}
-        onUpdateAtmosphere={handleUpdateAtmosphere}
-        onCreateSymbolFromRange={handleCreateSymbolFromRange}
-        onPlaceSymbolInstance={handlePlaceSymbolInstance}
-        onUpdateSymbolInstance={handleUpdateSymbolInstance}
-        onDeleteSymbolInstance={handleDeleteSymbolInstance}
-        onDeleteSymbolDef={handleDeleteSymbolDef}
-        onSelectSymbolInstance={setSelectedSymbolInstanceId}
-        onUploadAudioFile={handleUploadAudioFile}
-        onUpdateAudioTrack={handleUpdateAudioTrack}
-        onRemoveAudioTrack={handleRemoveAudioTrack}
-        onAddMarker={handleAddMarker}
-        onDeleteMarker={handleDeleteMarker}
-      />
+      {/* Draggable Horizontal Splitter for Timeline Window */}
+      {!zenMode && (
+        <div
+          role="separator"
+          aria-orientation="horizontal"
+          aria-label="Resize timeline panel"
+          title="Drag to resize timeline height · Double-click to reset"
+          onPointerDown={(e) => {
+            e.preventDefault();
+            resizerDragRef.current = {
+              type: 'timeline',
+              startPos: e.clientY,
+              startSize: timelineHeight,
+            };
+            setActiveResizer('timeline');
+          }}
+          onDoubleClick={() => setTimelineHeight(190)}
+          className={`h-1.5 shrink-0 cursor-row-resize transition-colors z-30 ${
+            activeResizer === 'timeline'
+              ? 'bg-[#F05438]'
+              : 'bg-transparent hover:bg-[#F05438]/60'
+          }`}
+        />
+      )}
+
+      {/* Collapsible Bottom Studio Dock (Hidden in Zen Mode) */}
+      {!zenMode && (
+        <Timeline
+          height={timelineHeight}
+          frames={project.frames}
+          currentFrameIndex={currentFrameIndex}
+          timelineFrame={safeTimelineFrame}
+          totalExposureFrames={totalExposureFrames}
+          fps={project.fps}
+          isPlaying={isPlaying}
+          isLooping={isLooping}
+          hasCopiedFrame={copiedFrame !== null}
+          aspectRatio={project.width / project.height}
+          activeLayer={activeLayer}
+          camera={cameraTrack}
+          lighting={lightingSettings}
+          selectedLightId={selectedLightId}
+          textures={allTextures}
+          activeTextureId={toolSettings.activeTextureId}
+          perspectiveProjection={perspectiveProjection}
+          atmosphere={atmosphereEffects}
+          symbols={project.symbols || []}
+          symbolInstances={project.symbolInstances || []}
+          selectedSymbolInstanceId={selectedSymbolInstanceId}
+          audioTrack={project.audioTrack}
+          markers={project.markers || []}
+          onSelectTimelineFrame={handleSelectTimelineFrame}
+          onSelectCelFrame={handleSelectCelFrame}
+          onSetFrameHold={handleSetFrameHold}
+          onTogglePlay={() => {
+            stageRef.current?.commitPendingOverlays();
+            setIsPlaying((p) => !p);
+          }}
+          onToggleLoop={() => setIsLooping((l) => !l)}
+          onChangeFps={(fps) =>
+            setProject({ ...project, fps, updatedAt: Date.now() })
+          }
+          onAddFrame={handleAddFrame}
+          onDuplicateFrame={handleDuplicateFrame}
+          onCopyFrame={handleCopyFrame}
+          onPasteFrame={handlePasteFrame}
+          onDeleteFrame={handleDeleteFrame}
+          onMoveFrame={handleMoveFrame}
+          onUpsertLayerKeyframe={handleUpsertLayerKeyframe}
+          onDeleteLayerKeyframe={handleDeleteLayerKeyframe}
+          onToggleCameraEnabled={handleToggleCameraEnabled}
+          onUpdateCameraSettings={handleUpdateCameraSettings}
+          onUpsertCameraKeyframe={handleUpsertCameraKeyframe}
+          onDeleteCameraKeyframe={handleDeleteCameraKeyframe}
+          onUpdateLighting={handleUpdateLighting}
+          onAddLight={handleAddLight}
+          onSelectLight={setSelectedLightId}
+          onUpdateLight={handleUpdateLight}
+          onDeleteLight={handleDeleteLight}
+          onUpsertLightKeyframe={handleUpsertLightKeyframe}
+          onDeleteLightKeyframe={handleDeleteLightKeyframe}
+          onImportTextureFile={handleImportTextureFile}
+          onSelectTextureBrush={handleSelectTextureBrush}
+          onFillLayerWithTexture={handleFillLayerWithTexture}
+          onStartPerspectiveProjection={handleStartPerspectiveProjection}
+          onUpdatePerspectiveProjection={handleUpdatePerspectiveProjection}
+          onStampPerspectiveProjection={handleStampPerspectiveProjection}
+          onUpdateAtmosphere={handleUpdateAtmosphere}
+          onCreateSymbolFromRange={handleCreateSymbolFromRange}
+          onPlaceSymbolInstance={handlePlaceSymbolInstance}
+          onUpdateSymbolInstance={handleUpdateSymbolInstance}
+          onDeleteSymbolInstance={handleDeleteSymbolInstance}
+          onDeleteSymbolDef={handleDeleteSymbolDef}
+          onSelectSymbolInstance={setSelectedSymbolInstanceId}
+          onUploadAudioFile={handleUploadAudioFile}
+          onUpdateAudioTrack={handleUpdateAudioTrack}
+          onRemoveAudioTrack={handleRemoveAudioTrack}
+          onAddMarker={handleAddMarker}
+          onDeleteMarker={handleDeleteMarker}
+        />
+      )}
+
+      {/* Minimal Low-Glare Floating Bar in Zen Mode */}
+      {zenMode && (
+        <div className="fixed bottom-4 left-1/2 -translate-x-1/2 flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[#1B1D22]/90 border border-[#303440] shadow-2xl z-40">
+          <button
+            onClick={handleUndo}
+            disabled={undoStack.length === 0}
+            title="Undo"
+            className="p-1.5 rounded text-[#B8BFCC] hover:text-white disabled:opacity-30 cursor-pointer"
+          >
+            <Undo2 className="w-4 h-4" />
+          </button>
+          <button
+            onClick={handleRedo}
+            disabled={redoStack.length === 0}
+            title="Redo"
+            className="p-1.5 rounded text-[#B8BFCC] hover:text-white disabled:opacity-30 cursor-pointer"
+          >
+            <Redo2 className="w-4 h-4" />
+          </button>
+          <button
+            onClick={() => setIsPlaying((p) => !p)}
+            title="Play / Pause"
+            className="p-1.5 rounded text-[#B8BFCC] hover:text-white cursor-pointer"
+          >
+            {isPlaying ? <Pause className="w-4 h-4" /> : <Play className="w-4 h-4" />}
+          </button>
+          <div className="w-px h-4 bg-[#303440] mx-1" />
+          <button
+            onClick={() => setZenMode(false)}
+            className="flex items-center gap-1.5 px-2.5 py-1 rounded bg-[#2A9D8F]/25 hover:bg-[#2A9D8F]/35 text-xs font-medium text-[#7CE5D7] cursor-pointer"
+          >
+            <EyeOff className="w-3.5 h-3.5" />
+            <span>Exit Zen (Z)</span>
+          </button>
+        </div>
+      )}
 
       {/* Modals */}
+      {showProjectSettings && (
+        <ProjectSettingsModal
+          project={project}
+          eyeComfort={eyeComfortSettings}
+          onClose={() => setShowProjectSettings(false)}
+          onApplyProjectSettings={handleApplyProjectSettings}
+          onUpdateEyeComfort={handleUpdateEyeComfort}
+        />
+      )}
+
+      {showRotoscope && (
+        <RotoscopeModal
+          projectWidth={project.width}
+          projectHeight={project.height}
+          projectFps={project.fps}
+          onClose={() => setShowRotoscope(false)}
+          onImportVideoFrames={handleImportVideoFrames}
+        />
+      )}
+
       {showExport && (
         <ExportModal
           project={project}
@@ -2776,7 +3595,12 @@ export default function App() {
       )}
 
       {showShortcuts && (
-        <ShortcutsModal onClose={() => setShowShortcuts(false)} />
+        <ShortcutsModal
+          shortcuts={shortcuts}
+          onChangeShortcut={handleChangeShortcut}
+          onResetShortcuts={handleResetShortcuts}
+          onClose={() => setShowShortcuts(false)}
+        />
       )}
 
       {showBrushLibrary && (

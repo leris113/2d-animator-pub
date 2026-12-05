@@ -7,9 +7,13 @@ import React, {
   forwardRef,
 } from 'react';
 import {
+  ActiveAdjustmentSession,
+  AdjustmentParams,
   AnimationFrame,
   AtmosphereEffect,
   CameraTrack,
+  DEFAULT_EYE_COMFORT,
+  EyeComfortSettings,
   GridStyle,
   LayerMeta,
   LightingSettings,
@@ -36,12 +40,19 @@ import {
 } from '../utils/animationEngine';
 import { renderAtmosphereEffects } from '../utils/atmosphereEngine';
 import {
+  EYE_COMFORT_BACKDROPS,
+  getBackdropTextureDataUrl,
+} from '../utils/backdropTextures';
+import { applyBlurBrushDab } from '../utils/blurBrushEngine';
+import {
+  drawLayerImageCentered,
   drawShapeOnContext,
   drawStrokeOnContext,
   loadImage,
   makeId,
   renderTintedFrameToContext,
   renderVectorStrokesOnContext,
+  resolveLayerImageUrl,
   rgbToHex,
 } from '../utils/canvasUtils';
 import {
@@ -54,12 +65,57 @@ import {
   loadTextureImage,
   renderPerspectiveTextureQuad,
 } from '../utils/textureEngine';
+import {
+  applyLiquifyDab,
+  renderAdjustmentToCanvas,
+} from '../utils/adjustmentsEngine';
+import { AdjustmentsBar } from './AdjustmentsBar';
+
+/**
+ * Renders an inactive layer's raster PNG, preserving natural dimensions for
+ * overscan artwork (so extended off-stage drawings extend outside the camera frame).
+ */
+const StageLayerImage: React.FC<{
+  src: string;
+  alt: string;
+  stageWidth: number;
+  stageHeight: number;
+}> = ({ src, alt, stageWidth, stageHeight }) => {
+  const [nat, setNat] = useState<{ w: number; h: number } | null>(null);
+  const isOverscan =
+    nat !== null && (nat.w > stageWidth + 2 || nat.h > stageHeight + 2);
+  const style: React.CSSProperties = isOverscan
+    ? {
+        left: (stageWidth - nat.w) / 2,
+        top: (stageHeight - nat.h) / 2,
+        width: nat.w,
+        height: nat.h,
+      }
+    : { left: 0, top: 0, width: stageWidth, height: stageHeight };
+
+  return (
+    <img
+      src={src}
+      alt={alt}
+      draggable={false}
+      onLoad={(e) => {
+        const img = e.currentTarget;
+        setNat({ w: img.naturalWidth, h: img.naturalHeight });
+      }}
+      style={style}
+      className="pointer-events-none absolute max-w-none"
+    />
+  );
+};
 
 export interface CanvasStageHandle {
   performSelectionAction: (
     action: 'flipH' | 'flipV' | 'rotate90' | 'duplicate' | 'delete' | 'commit'
   ) => void;
   commitPendingOverlays: () => void;
+  applyActiveAdjustment: () => void;
+  cancelActiveAdjustment: () => void;
+  resetActiveAdjustment: () => void;
 }
 
 interface FloatingSelection {
@@ -75,6 +131,8 @@ interface CanvasStageProps {
   height: number;
   fps: number;
   backgroundColor: string;
+  eyeComfort?: EyeComfortSettings;
+  overscanEnabled?: boolean;
   layers: LayerMeta[];
   activeLayerId: string;
   frames: AnimationFrame[];
@@ -103,6 +161,7 @@ interface CanvasStageProps {
   onChangeZoom: (nextZoom: number) => void;
   onChangePan: (nextPan: { x: number; y: number }) => void;
   onCommitLayerImage: (layerId: string, dataUrl: string) => void;
+  onCommitRasterAndClearVectors: (layerId: string, dataUrl: string) => void;
   onAddVectorStroke: (stroke: VectorStroke) => void;
   onUpdateVectorStroke: (strokeId: string, points: Point[]) => void;
   onDeleteVectorStroke: (strokeId: string) => void;
@@ -116,6 +175,11 @@ interface CanvasStageProps {
   onStampPerspectiveProjection: () => void;
   onSampleColor: (hex: string) => void;
   onSelectionStateChange: (hasSelection: boolean) => void;
+  activeAdjustment?: ActiveAdjustmentSession | null;
+  onUpdateAdjustmentParams?: (patch: Partial<AdjustmentParams>) => void;
+  onResetAdjustment?: () => void;
+  onCancelAdjustment?: () => void;
+  onApplyAdjustment?: () => void;
 }
 
 export const CanvasStage = forwardRef<CanvasStageHandle, CanvasStageProps>(
@@ -125,6 +189,8 @@ export const CanvasStage = forwardRef<CanvasStageHandle, CanvasStageProps>(
       height,
       fps,
       backgroundColor,
+      eyeComfort = DEFAULT_EYE_COMFORT,
+      overscanEnabled = false,
       layers,
       activeLayerId,
       frames,
@@ -153,6 +219,7 @@ export const CanvasStage = forwardRef<CanvasStageHandle, CanvasStageProps>(
       onChangeZoom,
       onChangePan,
       onCommitLayerImage,
+      onCommitRasterAndClearVectors,
       onAddVectorStroke,
       onUpdateVectorStroke,
       onDeleteVectorStroke,
@@ -166,10 +233,16 @@ export const CanvasStage = forwardRef<CanvasStageHandle, CanvasStageProps>(
       onStampPerspectiveProjection,
       onSampleColor,
       onSelectionStateChange,
+      activeAdjustment = null,
+      onUpdateAdjustmentParams,
+      onResetAdjustment,
+      onCancelAdjustment,
+      onApplyAdjustment,
     },
     ref
   ) => {
     const viewportRef = useRef<HTMLDivElement>(null);
+    const stageRef = useRef<HTMLDivElement>(null);
     const activeCanvasRef = useRef<HTMLCanvasElement>(null);
     const vectorCanvasRefs = useRef<Record<string, HTMLCanvasElement | null>>({});
     const overlayCanvasRef = useRef<HTMLCanvasElement>(null);
@@ -178,13 +251,29 @@ export const CanvasStage = forwardRef<CanvasStageHandle, CanvasStageProps>(
     const atmosphereCanvasRef = useRef<HTMLCanvasElement>(null);
     const projectionCanvasRef = useRef<HTMLCanvasElement>(null);
 
+    // Overscan extended buffer geometry (stage camera frame sits at [padX..padX+width, padY..padY+height])
+    const padX = overscanEnabled ? Math.round(width * 0.5) : 0;
+    const padY = overscanEnabled ? Math.round(height * 0.5) : 0;
+    const bufW = width + padX * 2;
+    const bufH = height + padY * 2;
+
     // Drawing refs (kept in refs to avoid React re-renders during 120Hz strokes)
     const isDrawingRef = useRef(false);
     const pointsRef = useRef<Point[]>([]);
+    const flattenedVectorsRef = useRef(false);
+    const lastBlurPtRef = useRef<Point | null>(null);
     const shapeStartRef = useRef<Point | null>(null);
     const isPanningRef = useRef(false);
     const panStartRef = useRef<{ x: number; y: number; origX: number; origY: number } | null>(null);
     const spaceHeldRef = useRef(false);
+
+    // Live Layer Adjustment snapshots (preserves untouched raster + vector state until Apply)
+    const adjCombinedBaseRef = useRef<HTMLCanvasElement | null>(null);
+    const adjRawRasterRef = useRef<HTMLCanvasElement | null>(null);
+    const adjHadVectorsRef = useRef(false);
+    const adjSessionKeyRef = useRef<string | null>(null);
+    const lastLiquifyPtRef = useRef<Point | null>(null);
+    const isLiquifyingRef = useRef(false);
 
     // Selection state
     const selectionRef = useRef<FloatingSelection | null>(null);
@@ -247,7 +336,17 @@ export const CanvasStage = forwardRef<CanvasStageHandle, CanvasStageProps>(
       y: number;
       value: string;
     } | null>(null);
+    const textInputRef = useRef<HTMLInputElement>(null);
     const [lockedNotice, setLockedNotice] = useState(false);
+
+    useEffect(() => {
+      if (textPlacement) {
+        const raf = requestAnimationFrame(() => {
+          textInputRef.current?.focus();
+        });
+        return () => cancelAnimationFrame(raf);
+      }
+    }, [textPlacement?.x, textPlacement?.y]);
 
     const currentFrame = frames[currentFrameIndex];
     const activeLayer = layers.find((l) => l.id === activeLayerId);
@@ -291,7 +390,7 @@ export const CanvasStage = forwardRef<CanvasStageHandle, CanvasStageProps>(
           const tf = evaluateLayerTransform(layer.keyframes, layer.opacity, timelineFrame);
           if (tf.opacity <= 0) continue;
 
-          const dataUrl = currentFrame.layers[layer.id];
+          const dataUrl = resolveLayerImageUrl(currentFrame, layer, frames[0]);
           const hasVectors = currentFrame.vectorStrokes?.some(
             (s) => s.layerId === layer.id
           );
@@ -317,7 +416,7 @@ export const CanvasStage = forwardRef<CanvasStageHandle, CanvasStageProps>(
             try {
               const img = await loadImage(dataUrl);
               if (cancelled) return;
-              lbCtx.drawImage(img, 0, 0, width, height);
+              drawLayerImageCentered(lbCtx, img, width, height, false);
             } catch {
               // skip
             }
@@ -459,7 +558,7 @@ export const CanvasStage = forwardRef<CanvasStageHandle, CanvasStageProps>(
         if (!vCanvas) continue;
         const vctx = vCanvas.getContext('2d');
         if (!vctx) continue;
-        vctx.clearRect(0, 0, width, height);
+        vctx.clearRect(0, 0, bufW, bufH);
 
         const strokes = currentFrame?.vectorStrokes;
         if (!strokes || strokes.length === 0) continue;
@@ -472,7 +571,10 @@ export const CanvasStage = forwardRef<CanvasStageHandle, CanvasStageProps>(
             )
           : strokes;
 
+        vctx.save();
+        vctx.translate(padX, padY);
         renderVectorStrokesOnContext(vctx, effectiveStrokes, layer.id, linkedSwatches);
+        vctx.restore();
       }
     }, [
       layers,
@@ -480,8 +582,10 @@ export const CanvasStage = forwardRef<CanvasStageHandle, CanvasStageProps>(
       currentFrame?.vectorStrokes,
       linkedSwatches,
       draftEditedStroke,
-      width,
-      height,
+      bufW,
+      bufH,
+      padX,
+      padY,
     ]);
 
     // Redraw overlay canvas for active floating selection
@@ -490,14 +594,15 @@ export const CanvasStage = forwardRef<CanvasStageHandle, CanvasStageProps>(
       if (!overlay) return;
       const octx = overlay.getContext('2d');
       if (!octx) return;
-      octx.clearRect(0, 0, width, height);
+      octx.clearRect(0, 0, bufW, bufH);
 
       const sel = selectionRef.current;
       if (!sel) return;
 
+      octx.save();
+      octx.translate(padX, padY);
       octx.drawImage(sel.canvas, sel.x, sel.y, sel.width, sel.height);
 
-      octx.save();
       octx.strokeStyle = '#F05438';
       octx.lineWidth = Math.max(1.5, 2 / zoom);
       octx.setLineDash([6 / zoom, 4 / zoom]);
@@ -521,7 +626,20 @@ export const CanvasStage = forwardRef<CanvasStageHandle, CanvasStageProps>(
         handleSize
       );
       octx.restore();
-    }, [width, height, zoom]);
+    }, [bufW, bufH, padX, padY, zoom]);
+
+    const commitActiveCanvasBuffer = useCallback(
+      (canvas: HTMLCanvasElement) => {
+        const dataUrl = canvas.toDataURL('image/png');
+        if (flattenedVectorsRef.current) {
+          flattenedVectorsRef.current = false;
+          onCommitRasterAndClearVectors(activeLayerId, dataUrl);
+        } else {
+          onCommitLayerImage(activeLayerId, dataUrl);
+        }
+      },
+      [activeLayerId, onCommitLayerImage, onCommitRasterAndClearVectors]
+    );
 
     const commitFloatingSelection = useCallback(() => {
       const sel = selectionRef.current;
@@ -531,15 +649,18 @@ export const CanvasStage = forwardRef<CanvasStageHandle, CanvasStageProps>(
 
       const ctx = activeCanvas.getContext('2d');
       if (ctx) {
+        ctx.save();
+        ctx.translate(padX, padY);
         ctx.drawImage(sel.canvas, sel.x, sel.y, sel.width, sel.height);
-        onCommitLayerImage(activeLayerId, activeCanvas.toDataURL('image/png'));
+        ctx.restore();
+        commitActiveCanvasBuffer(activeCanvas);
       }
       selectionRef.current = null;
       onSelectionStateChange(false);
       if (overlay) {
-        overlay.getContext('2d')?.clearRect(0, 0, width, height);
+        overlay.getContext('2d')?.clearRect(0, 0, bufW, bufH);
       }
-    }, [activeLayerId, height, onCommitLayerImage, onSelectionStateChange, width]);
+    }, [bufH, bufW, commitActiveCanvasBuffer, onSelectionStateChange, padX, padY]);
 
     // Commit selection when switching tools
     useEffect(() => {
@@ -548,35 +669,45 @@ export const CanvasStage = forwardRef<CanvasStageHandle, CanvasStageProps>(
       }
     }, [activeTool, commitFloatingSelection]);
 
-    // Sync active layer raster canvas whenever frame, layer, or raster dataUrl changes
+    // Sync active layer raster canvas whenever frame, layer, overscan, or raster dataUrl changes
     useEffect(() => {
       if (selectionRef.current) {
         selectionRef.current = null;
         onSelectionStateChange(false);
-        overlayCanvasRef.current?.getContext('2d')?.clearRect(0, 0, width, height);
+        overlayCanvasRef.current?.getContext('2d')?.clearRect(0, 0, bufW, bufH);
       }
+      flattenedVectorsRef.current = false;
 
       const canvas = activeCanvasRef.current;
       if (!canvas) return;
       const ctx = canvas.getContext('2d');
       if (!ctx) return;
 
-      const dataUrl = currentFrame?.layers[activeLayerId];
+      const dataUrl =
+        currentFrame && activeLayer
+          ? resolveLayerImageUrl(currentFrame, activeLayer, frames[0])
+          : currentFrame?.layers[activeLayerId];
       let cancelled = false;
 
       if (!dataUrl) {
-        ctx.clearRect(0, 0, width, height);
+        ctx.clearRect(0, 0, bufW, bufH);
         return;
       }
 
       loadImage(dataUrl)
         .then((img) => {
           if (cancelled) return;
-          ctx.clearRect(0, 0, width, height);
-          ctx.drawImage(img, 0, 0, width, height);
+          ctx.clearRect(0, 0, bufW, bufH);
+          const isImgOverscan =
+            img.naturalWidth > width + 2 || img.naturalHeight > height + 2;
+          const dx = isImgOverscan ? (bufW - img.naturalWidth) / 2 : padX;
+          const dy = isImgOverscan ? (bufH - img.naturalHeight) / 2 : padY;
+          const dw = isImgOverscan ? img.naturalWidth : width;
+          const dh = isImgOverscan ? img.naturalHeight : height;
+          ctx.drawImage(img, dx, dy, dw, dh);
         })
         .catch(() => {
-          if (!cancelled) ctx.clearRect(0, 0, width, height);
+          if (!cancelled) ctx.clearRect(0, 0, bufW, bufH);
         });
 
       return () => {
@@ -585,13 +716,19 @@ export const CanvasStage = forwardRef<CanvasStageHandle, CanvasStageProps>(
     }, [
       currentFrame?.id,
       currentFrame?.layers[activeLayerId],
+      frames,
+      activeLayer,
       activeLayerId,
       width,
       height,
+      bufW,
+      bufH,
+      padX,
+      padY,
       onSelectionStateChange,
     ]);
 
-    // Render Onion Skin canvas (includes both raster & linked-swatch vector strokes!)
+    // Render Onion Skin canvas (uses low-glare Pastel Tints when Eye-Comfort pastelOnionSkin is enabled)
     useEffect(() => {
       const onionCanvas = onionCanvasRef.current;
       if (!onionCanvas) return;
@@ -603,6 +740,8 @@ export const CanvasStage = forwardRef<CanvasStageHandle, CanvasStageProps>(
       if (isPlaying || !onionSkin.enabled) return;
 
       let cancelled = false;
+      const prevTint = eyeComfort.pastelOnionSkin ? '#C78B95' : '#E63946';
+      const nextTint = eyeComfort.pastelOnionSkin ? '#88AFC9' : '#2A85FF';
 
       const drawOnionFrames = async () => {
         const temp = document.createElement('canvas');
@@ -620,9 +759,10 @@ export const CanvasStage = forwardRef<CanvasStageHandle, CanvasStageProps>(
             layers,
             width,
             height,
-            onionSkin.tinted ? '#E63946' : null,
+            onionSkin.tinted ? prevTint : null,
             falloff,
-            linkedSwatches
+            linkedSwatches,
+            frames[0]
           );
         }
 
@@ -636,9 +776,10 @@ export const CanvasStage = forwardRef<CanvasStageHandle, CanvasStageProps>(
             layers,
             width,
             height,
-            onionSkin.tinted ? '#2A85FF' : null,
+            onionSkin.tinted ? nextTint : null,
             falloff,
-            linkedSwatches
+            linkedSwatches,
+            frames[0]
           );
         }
 
@@ -657,6 +798,7 @@ export const CanvasStage = forwardRef<CanvasStageHandle, CanvasStageProps>(
       frames,
       layers,
       onionSkin,
+      eyeComfort.pastelOnionSkin,
       isPlaying,
       linkedSwatches,
       width,
@@ -668,6 +810,125 @@ export const CanvasStage = forwardRef<CanvasStageHandle, CanvasStageProps>(
         renderSelectionOverlay();
       }
     }, [zoom, renderSelectionOverlay]);
+
+    // Live non-destructive Adjustment preview engine
+    const restoreUntouchedAdjustmentLayer = useCallback(() => {
+      const activeCanvas = activeCanvasRef.current;
+      if (activeCanvas && adjRawRasterRef.current) {
+        const actx = activeCanvas.getContext('2d');
+        if (actx) {
+          actx.clearRect(0, 0, bufW, bufH);
+          actx.drawImage(adjRawRasterRef.current, 0, 0);
+        }
+      }
+      // Restore active vector canvas if vectors were temporarily hidden
+      if (adjHadVectorsRef.current) {
+        const vCanvas = vectorCanvasRefs.current[activeLayerId];
+        if (vCanvas) {
+          const vctx = vCanvas.getContext('2d');
+          if (vctx) {
+            vctx.clearRect(0, 0, bufW, bufH);
+            vctx.save();
+            vctx.translate(padX, padY);
+            renderVectorStrokesOnContext(
+              vctx,
+              currentFrame?.vectorStrokes,
+              activeLayerId,
+              linkedSwatches
+            );
+            vctx.restore();
+          }
+        }
+      }
+      adjCombinedBaseRef.current = null;
+      adjRawRasterRef.current = null;
+      adjHadVectorsRef.current = false;
+      adjSessionKeyRef.current = null;
+      isLiquifyingRef.current = false;
+      lastLiquifyPtRef.current = null;
+    }, [activeLayerId, bufH, bufW, currentFrame?.vectorStrokes, linkedSwatches, padX, padY]);
+
+    useEffect(() => {
+      const activeCanvas = activeCanvasRef.current;
+      if (!activeAdjustment || !activeCanvas) {
+        if (adjSessionKeyRef.current) {
+          restoreUntouchedAdjustmentLayer();
+        }
+        return;
+      }
+
+      const sessionKey = `${activeAdjustment.id}:${currentFrame?.id || ''}:${activeLayerId}:${bufW}x${bufH}`;
+
+      // Capture fresh untouched snapshot when opening a new adjustment session
+      if (adjSessionKeyRef.current !== sessionKey) {
+        if (adjSessionKeyRef.current) {
+          restoreUntouchedAdjustmentLayer();
+        }
+
+        const rawSnap = document.createElement('canvas');
+        rawSnap.width = bufW;
+        rawSnap.height = bufH;
+        rawSnap.getContext('2d')?.drawImage(activeCanvas, 0, 0);
+
+        const combinedSnap = document.createElement('canvas');
+        combinedSnap.width = bufW;
+        combinedSnap.height = bufH;
+        const cctx = combinedSnap.getContext('2d')!;
+        cctx.drawImage(activeCanvas, 0, 0);
+
+        const hasVectors = Boolean(
+          currentFrame?.vectorStrokes?.some((s) => s.layerId === activeLayerId)
+        );
+        if (hasVectors) {
+          cctx.save();
+          cctx.translate(padX, padY);
+          renderVectorStrokesOnContext(
+            cctx,
+            currentFrame?.vectorStrokes,
+            activeLayerId,
+            linkedSwatches
+          );
+          cctx.restore();
+          const vCanvas = vectorCanvasRefs.current[activeLayerId];
+          vCanvas?.getContext('2d')?.clearRect(0, 0, bufW, bufH);
+        }
+
+        adjRawRasterRef.current = rawSnap;
+        adjCombinedBaseRef.current = combinedSnap;
+        adjHadVectorsRef.current = hasVectors;
+        adjSessionKeyRef.current = sessionKey;
+
+        // Initial render into activeCanvas (including copying combined pixels for Liquify)
+        renderAdjustmentToCanvas(
+          combinedSnap,
+          activeCanvas,
+          activeAdjustment.id,
+          activeAdjustment.params
+        );
+        return;
+      }
+
+      // Live parameter updates (Liquify updates interactively on pointer drag rather than resetting)
+      if (activeAdjustment.id !== 'liquify' && adjCombinedBaseRef.current) {
+        renderAdjustmentToCanvas(
+          adjCombinedBaseRef.current,
+          activeCanvas,
+          activeAdjustment.id,
+          activeAdjustment.params
+        );
+      }
+    }, [
+      activeAdjustment,
+      activeLayerId,
+      bufH,
+      bufW,
+      currentFrame?.id,
+      currentFrame?.vectorStrokes,
+      linkedSwatches,
+      padX,
+      padY,
+      restoreUntouchedAdjustmentLayer,
+    ]);
 
     useImperativeHandle(
       ref,
@@ -684,10 +945,10 @@ export const CanvasStage = forwardRef<CanvasStageHandle, CanvasStageProps>(
           if (action === 'delete') {
             selectionRef.current = null;
             onSelectionStateChange(false);
-            overlayCanvasRef.current?.getContext('2d')?.clearRect(0, 0, width, height);
+            overlayCanvasRef.current?.getContext('2d')?.clearRect(0, 0, bufW, bufH);
             const activeCanvas = activeCanvasRef.current;
             if (activeCanvas) {
-              onCommitLayerImage(activeLayerId, activeCanvas.toDataURL('image/png'));
+              commitActiveCanvasBuffer(activeCanvas);
             }
             return;
           }
@@ -696,8 +957,13 @@ export const CanvasStage = forwardRef<CanvasStageHandle, CanvasStageProps>(
             const activeCanvas = activeCanvasRef.current;
             if (activeCanvas) {
               const ctx = activeCanvas.getContext('2d');
-              ctx?.drawImage(sel.canvas, sel.x, sel.y, sel.width, sel.height);
-              onCommitLayerImage(activeLayerId, activeCanvas.toDataURL('image/png'));
+              if (ctx) {
+                ctx.save();
+                ctx.translate(padX, padY);
+                ctx.drawImage(sel.canvas, sel.x, sel.y, sel.width, sel.height);
+                ctx.restore();
+                commitActiveCanvasBuffer(activeCanvas);
+              }
             }
             sel.x += 20;
             sel.y += 20;
@@ -749,24 +1015,98 @@ export const CanvasStage = forwardRef<CanvasStageHandle, CanvasStageProps>(
           if (selectionRef.current) {
             commitFloatingSelection();
           }
+          if (textPlacement && textPlacement.value.trim()) {
+            commitTextStamp();
+          } else if (textPlacement) {
+            setTextPlacement(null);
+          }
+        },
+        applyActiveAdjustment: () => {
+          const activeCanvas = activeCanvasRef.current;
+          if (!activeCanvas || !adjSessionKeyRef.current) return;
+          const dataUrl = activeCanvas.toDataURL('image/png');
+          const hadVectors = adjHadVectorsRef.current;
+          adjCombinedBaseRef.current = null;
+          adjRawRasterRef.current = null;
+          adjHadVectorsRef.current = false;
+          adjSessionKeyRef.current = null;
+          isLiquifyingRef.current = false;
+          lastLiquifyPtRef.current = null;
+          if (hadVectors) {
+            onCommitRasterAndClearVectors(activeLayerId, dataUrl);
+          } else {
+            onCommitLayerImage(activeLayerId, dataUrl);
+          }
+        },
+        cancelActiveAdjustment: () => {
+          restoreUntouchedAdjustmentLayer();
+        },
+        resetActiveAdjustment: () => {
+          const activeCanvas = activeCanvasRef.current;
+          if (activeCanvas && adjCombinedBaseRef.current) {
+            const actx = activeCanvas.getContext('2d');
+            if (actx) {
+              actx.clearRect(0, 0, bufW, bufH);
+              actx.drawImage(adjCombinedBaseRef.current, 0, 0);
+            }
+          }
         },
       }),
       [
         activeLayerId,
+        bufH,
+        bufW,
+        commitActiveCanvasBuffer,
         commitFloatingSelection,
-        height,
         onCommitLayerImage,
+        onCommitRasterAndClearVectors,
         onSelectionStateChange,
+        padX,
+        padY,
         renderSelectionOverlay,
-        width,
+        restoreUntouchedAdjustmentLayer,
+        textPlacement,
+        activeColor,
+        toolSettings.brushOpacity,
+        toolSettings.textBold,
+        toolSettings.textSize,
       ]
     );
 
-    // Map client screen coords -> internal canvas pixel coordinates
+    // Flattens active layer's vector strokes into activeCanvasRef so pixel tools
+    // (Eraser, Blur & FX Brush, Lasso Select) work seamlessly on all strokes!
+    const flattenActiveVectorsToRaster = useCallback(() => {
+      const hasActiveVectors = currentFrame?.vectorStrokes?.some(
+        (s) => s.layerId === activeLayerId
+      );
+      if (!hasActiveVectors) return;
+      const activeCanvas = activeCanvasRef.current;
+      if (!activeCanvas) return;
+      const actx = activeCanvas.getContext('2d');
+      if (!actx) return;
+
+      actx.save();
+      actx.translate(padX, padY);
+      renderVectorStrokesOnContext(
+        actx,
+        currentFrame?.vectorStrokes,
+        activeLayerId,
+        linkedSwatches
+      );
+      actx.restore();
+
+      const vCanvas = vectorCanvasRefs.current[activeLayerId];
+      if (vCanvas) {
+        vCanvas.getContext('2d')?.clearRect(0, 0, bufW, bufH);
+      }
+      flattenedVectorsRef.current = true;
+    }, [activeLayerId, bufH, bufW, currentFrame?.vectorStrokes, linkedSwatches, padX, padY]);
+
+    // Map client screen coords -> stage camera-frame coordinates (can be negative or > width in Overscan mode)
     const clientToCanvas = (clientX: number, clientY: number): Point => {
-      const canvas = activeCanvasRef.current;
-      if (!canvas) return { x: 0, y: 0 };
-      const rect = canvas.getBoundingClientRect();
+      const stageEl = stageRef.current;
+      if (!stageEl) return { x: 0, y: 0 };
+      const rect = stageEl.getBoundingClientRect();
       return {
         x: ((clientX - rect.left) / rect.width) * width,
         y: ((clientY - rect.top) / rect.height) * height,
@@ -791,13 +1131,16 @@ export const CanvasStage = forwardRef<CanvasStageHandle, CanvasStageProps>(
         tctx.save();
         tctx.globalAlpha = layer.opacity;
         if (layer.id === activeLayerId && activeCanvasRef.current) {
-          tctx.drawImage(activeCanvasRef.current, 0, 0);
-        } else if (currentFrame?.layers[layer.id]) {
-          try {
-            const img = await loadImage(currentFrame.layers[layer.id]);
-            tctx.drawImage(img, 0, 0, width, height);
-          } catch {
-            // ignore
+          tctx.drawImage(activeCanvasRef.current, -padX, -padY);
+        } else if (currentFrame) {
+          const url = resolveLayerImageUrl(currentFrame, layer, frames[0]);
+          if (url) {
+            try {
+              const img = await loadImage(url);
+              drawLayerImageCentered(tctx, img, width, height, false);
+            } catch {
+              // ignore
+            }
           }
         }
         renderVectorStrokesOnContext(
@@ -872,7 +1215,30 @@ export const CanvasStage = forwardRef<CanvasStageHandle, CanvasStageProps>(
         return;
       }
 
+      // Interactive Liquify adjustment mode: sculpt pixels directly on active canvas!
+      if (activeAdjustment) {
+        if (activeAdjustment.id === 'liquify' && activeCanvasRef.current) {
+          e.currentTarget.setPointerCapture(e.pointerId);
+          isLiquifyingRef.current = true;
+          lastLiquifyPtRef.current = pt;
+          applyLiquifyDab(activeCanvasRef.current, {
+            mode: activeAdjustment.params.liquifyMode,
+            x: pt.x + padX,
+            y: pt.y + padY,
+            prevX: pt.x + padX,
+            prevY: pt.y + padY,
+            size: activeAdjustment.params.liquifySize,
+            strength: activeAdjustment.params.liquifyStrength / 100,
+          });
+        }
+        return;
+      }
+
       if (activeTool === 'text') {
+        e.preventDefault();
+        if (textPlacement && textPlacement.value.trim()) {
+          commitTextStamp();
+        }
         setTextPlacement({ x: pt.x, y: pt.y, value: '' });
         return;
       }
@@ -970,14 +1336,38 @@ export const CanvasStage = forwardRef<CanvasStageHandle, CanvasStageProps>(
         return;
       }
 
+      // Blur & FX Brush (Gaussian, Bokeh, Chrome, Motion, Smudge)
+      if (activeTool === 'blur') {
+        flattenActiveVectorsToRaster();
+        isDrawingRef.current = true;
+        lastBlurPtRef.current = pt;
+        const ctx = activeCanvasRef.current?.getContext('2d');
+        if (ctx) {
+          applyBlurBrushDab(ctx, {
+            mode: toolSettings.blurMode,
+            x: pt.x + padX,
+            y: pt.y + padY,
+            prevX: pt.x + padX,
+            prevY: pt.y + padY,
+            size: toolSettings.blurSize,
+            strength: toolSettings.blurStrength,
+          });
+        }
+        return;
+      }
+
       // Brush or Eraser
       isDrawingRef.current = true;
       const pressure = e.pointerType === 'pen' ? e.pressure || 0.5 : 0.65;
       pointsRef.current = [{ x: pt.x, y: pt.y, pressure }];
 
       if (activeTool === 'eraser') {
+        // Flatten vector strokes onto active raster buffer so Eraser erases EVERYTHING on the active layer!
+        flattenActiveVectorsToRaster();
         const ctx = activeCanvasRef.current?.getContext('2d');
         if (ctx) {
+          ctx.save();
+          ctx.translate(padX, padY);
           drawStrokeOnContext(ctx, pointsRef.current, {
             color: '#000000',
             size: toolSettings.eraserSize,
@@ -986,11 +1376,14 @@ export const CanvasStage = forwardRef<CanvasStageHandle, CanvasStageProps>(
             isEraser: true,
             eraserHardness: toolSettings.eraserHardness,
           });
+          ctx.restore();
         }
       } else {
         const octx = overlayCanvasRef.current?.getContext('2d');
         if (octx) {
-          octx.clearRect(0, 0, width, height);
+          octx.clearRect(0, 0, bufW, bufH);
+          octx.save();
+          octx.translate(padX, padY);
           drawStrokeOnContext(octx, pointsRef.current, {
             color: activeColor,
             size: toolSettings.brushSize,
@@ -1000,6 +1393,7 @@ export const CanvasStage = forwardRef<CanvasStageHandle, CanvasStageProps>(
             spacing: toolSettings.brushSpacing,
             jitter: toolSettings.brushJitter,
           });
+          octx.restore();
         }
       }
     };
@@ -1083,6 +1477,40 @@ export const CanvasStage = forwardRef<CanvasStageHandle, CanvasStageProps>(
 
       const pt = clientToCanvas(e.clientX, e.clientY);
 
+      // Interactive Liquify drag sculpting
+      if (
+        isLiquifyingRef.current &&
+        activeAdjustment?.id === 'liquify' &&
+        activeCanvasRef.current
+      ) {
+        const prevPt = lastLiquifyPtRef.current || pt;
+        const dist = Math.hypot(pt.x - prevPt.x, pt.y - prevPt.y);
+        const step = Math.max(4, activeAdjustment.params.liquifySize * 0.16);
+        if (dist >= step || activeAdjustment.params.liquifyMode !== 'push') {
+          const steps = Math.min(6, Math.max(1, Math.ceil(dist / step)));
+          let lx = prevPt.x;
+          let ly = prevPt.y;
+          for (let s = 1; s <= steps; s++) {
+            const t = s / steps;
+            const cx = prevPt.x + (pt.x - prevPt.x) * t;
+            const cy = prevPt.y + (pt.y - prevPt.y) * t;
+            applyLiquifyDab(activeCanvasRef.current, {
+              mode: activeAdjustment.params.liquifyMode,
+              x: cx + padX,
+              y: cy + padY,
+              prevX: lx + padX,
+              prevY: ly + padY,
+              size: activeAdjustment.params.liquifySize,
+              strength: activeAdjustment.params.liquifyStrength / 100,
+            });
+            lx = cx;
+            ly = cy;
+          }
+          lastLiquifyPtRef.current = pt;
+        }
+        return;
+      }
+
       // Dragging a Vector Control Point
       if (draggingNodeRef.current) {
         const drag = draggingNodeRef.current;
@@ -1115,8 +1543,9 @@ export const CanvasStage = forwardRef<CanvasStageHandle, CanvasStageProps>(
           lassoPointsRef.current.push(pt);
           const octx = overlayCanvasRef.current?.getContext('2d');
           if (octx && lassoPointsRef.current.length > 1) {
-            octx.clearRect(0, 0, width, height);
+            octx.clearRect(0, 0, bufW, bufH);
             octx.save();
+            octx.translate(padX, padY);
             octx.strokeStyle = '#F05438';
             octx.fillStyle = 'rgba(240, 84, 56, 0.08)';
             octx.lineWidth = Math.max(1.5, 2 / zoom);
@@ -1137,10 +1566,44 @@ export const CanvasStage = forwardRef<CanvasStageHandle, CanvasStageProps>(
 
       if (!isDrawingRef.current) return;
 
+      if (activeTool === 'blur') {
+        const prevPt = lastBlurPtRef.current || pt;
+        const dist = Math.hypot(pt.x - prevPt.x, pt.y - prevPt.y);
+        const step = Math.max(4, toolSettings.blurSize * 0.25);
+        if (dist >= step) {
+          const ctx = activeCanvasRef.current?.getContext('2d');
+          if (ctx) {
+            const count = Math.min(8, Math.ceil(dist / step));
+            let lx = prevPt.x;
+            let ly = prevPt.y;
+            for (let s = 1; s <= count; s++) {
+              const t = s / count;
+              const cx = prevPt.x + (pt.x - prevPt.x) * t;
+              const cy = prevPt.y + (pt.y - prevPt.y) * t;
+              applyBlurBrushDab(ctx, {
+                mode: toolSettings.blurMode,
+                x: cx + padX,
+                y: cy + padY,
+                prevX: lx + padX,
+                prevY: ly + padY,
+                size: toolSettings.blurSize,
+                strength: toolSettings.blurStrength,
+              });
+              lx = cx;
+              ly = cy;
+            }
+          }
+          lastBlurPtRef.current = pt;
+        }
+        return;
+      }
+
       if (activeTool === 'shape' && shapeStartRef.current) {
         const octx = overlayCanvasRef.current?.getContext('2d');
         if (octx) {
-          octx.clearRect(0, 0, width, height);
+          octx.clearRect(0, 0, bufW, bufH);
+          octx.save();
+          octx.translate(padX, padY);
           drawShapeOnContext(octx, shapeStartRef.current, pt, {
             shapeType: toolSettings.shapeType,
             color: activeColor,
@@ -1149,6 +1612,7 @@ export const CanvasStage = forwardRef<CanvasStageHandle, CanvasStageProps>(
             opacity: toolSettings.brushOpacity,
             constrain: e.shiftKey,
           });
+          octx.restore();
         }
         return;
       }
@@ -1156,7 +1620,11 @@ export const CanvasStage = forwardRef<CanvasStageHandle, CanvasStageProps>(
       const prev = pointsRef.current[pointsRef.current.length - 1];
       const pressure = e.pointerType === 'pen' ? e.pressure || 0.5 : 0.65;
       const smoothFactor =
-        activeTool === 'brush' ? toolSettings.brushSmoothing * 0.72 : 0.15;
+        activeTool === 'brush'
+          ? toolSettings.strokeCorrection
+            ? toolSettings.brushSmoothing * 0.72
+            : 0
+          : 0.15;
 
       const nextPoint: Point = prev
         ? {
@@ -1166,7 +1634,9 @@ export const CanvasStage = forwardRef<CanvasStageHandle, CanvasStageProps>(
           }
         : { x: pt.x, y: pt.y, pressure };
 
-      if (prev && Math.hypot(nextPoint.x - prev.x, nextPoint.y - prev.y) < 1.2) {
+      const minStep =
+        activeTool === 'brush' && !toolSettings.strokeCorrection ? 0.5 : 1.2;
+      if (prev && Math.hypot(nextPoint.x - prev.x, nextPoint.y - prev.y) < minStep) {
         return;
       }
 
@@ -1176,6 +1646,8 @@ export const CanvasStage = forwardRef<CanvasStageHandle, CanvasStageProps>(
         const ctx = activeCanvasRef.current?.getContext('2d');
         if (ctx) {
           const tail = pointsRef.current.slice(-3);
+          ctx.save();
+          ctx.translate(padX, padY);
           drawStrokeOnContext(ctx, tail, {
             color: '#000000',
             size: toolSettings.eraserSize,
@@ -1184,11 +1656,14 @@ export const CanvasStage = forwardRef<CanvasStageHandle, CanvasStageProps>(
             isEraser: true,
             eraserHardness: toolSettings.eraserHardness,
           });
+          ctx.restore();
         }
       } else {
         const octx = overlayCanvasRef.current?.getContext('2d');
         if (octx) {
-          octx.clearRect(0, 0, width, height);
+          octx.clearRect(0, 0, bufW, bufH);
+          octx.save();
+          octx.translate(padX, padY);
           drawStrokeOnContext(octx, pointsRef.current, {
             color: activeColor,
             size: toolSettings.brushSize,
@@ -1198,6 +1673,7 @@ export const CanvasStage = forwardRef<CanvasStageHandle, CanvasStageProps>(
             spacing: toolSettings.brushSpacing,
             jitter: toolSettings.brushJitter,
           });
+          octx.restore();
 
           // If a Seamless Texture Brush is active, mask the live stroke with the tiled texture!
           if (activeTexture) {
@@ -1212,7 +1688,7 @@ export const CanvasStage = forwardRef<CanvasStageHandle, CanvasStageProps>(
                 octx.save();
                 octx.globalCompositeOperation = 'source-in';
                 octx.fillStyle = pat;
-                octx.fillRect(0, 0, width, height);
+                octx.fillRect(0, 0, bufW, bufH);
                 octx.restore();
               }
             }
@@ -1245,6 +1721,12 @@ export const CanvasStage = forwardRef<CanvasStageHandle, CanvasStageProps>(
         return;
       }
 
+      if (isLiquifyingRef.current) {
+        isLiquifyingRef.current = false;
+        lastLiquifyPtRef.current = null;
+        return;
+      }
+
       // Finish Vector Node drag
       if (draggingNodeRef.current) {
         const { strokeId, draftPoints } = draggingNodeRef.current;
@@ -1264,24 +1746,27 @@ export const CanvasStage = forwardRef<CanvasStageHandle, CanvasStageProps>(
           const pts = lassoPointsRef.current;
           lassoPointsRef.current = [];
           const octx = overlayCanvasRef.current?.getContext('2d');
-          octx?.clearRect(0, 0, width, height);
+          octx?.clearRect(0, 0, bufW, bufH);
 
           if (pts.length < 4 || !activeCanvasRef.current) return;
 
-          let minX = width,
-            minY = height,
-            maxX = 0,
-            maxY = 0;
+          // Ensure vector strokes on active layer can also be lasso-lifted!
+          flattenActiveVectorsToRaster();
+
+          let minX = width + padX,
+            minY = height + padY,
+            maxX = -padX,
+            maxY = -padY;
           for (const p of pts) {
             minX = Math.min(minX, p.x);
             minY = Math.min(minY, p.y);
             maxX = Math.max(maxX, p.x);
             maxY = Math.max(maxY, p.y);
           }
-          const bx = Math.max(0, Math.floor(minX));
-          const by = Math.max(0, Math.floor(minY));
-          const bw = Math.min(width - bx, Math.ceil(maxX - bx));
-          const bh = Math.min(height - by, Math.ceil(maxY - by));
+          const bx = Math.max(-padX, Math.floor(minX));
+          const by = Math.max(-padY, Math.floor(minY));
+          const bw = Math.min(width + padX - bx, Math.ceil(maxX - bx));
+          const bh = Math.min(height + padY - by, Math.ceil(maxY - by));
           if (bw < 6 || bh < 6) return;
 
           const cutCanvas = document.createElement('canvas');
@@ -1296,7 +1781,7 @@ export const CanvasStage = forwardRef<CanvasStageHandle, CanvasStageProps>(
           }
           cctx.closePath();
           cctx.clip();
-          cctx.drawImage(activeCanvasRef.current, -bx, -by);
+          cctx.drawImage(activeCanvasRef.current, -(bx + padX), -(by + padY));
           cctx.restore();
 
           const checkData = cctx.getImageData(0, 0, bw, bh).data;
@@ -1311,6 +1796,7 @@ export const CanvasStage = forwardRef<CanvasStageHandle, CanvasStageProps>(
 
           const actx = activeCanvasRef.current.getContext('2d')!;
           actx.save();
+          actx.translate(padX, padY);
           actx.globalCompositeOperation = 'destination-out';
           actx.beginPath();
           actx.moveTo(pts[0].x, pts[0].y);
@@ -1341,9 +1827,17 @@ export const CanvasStage = forwardRef<CanvasStageHandle, CanvasStageProps>(
       const overlayCanvas = overlayCanvasRef.current;
       if (!activeCanvas || !overlayCanvas) return;
 
+      if (activeTool === 'blur') {
+        lastBlurPtRef.current = null;
+        commitActiveCanvasBuffer(activeCanvas);
+        return;
+      }
+
       if (activeTool === 'shape' && shapeStartRef.current) {
         const endPt = clientToCanvas(e.clientX, e.clientY);
         const actx = activeCanvas.getContext('2d')!;
+        actx.save();
+        actx.translate(padX, padY);
         drawShapeOnContext(actx, shapeStartRef.current, endPt, {
           shapeType: toolSettings.shapeType,
           color: activeColor,
@@ -1352,7 +1846,8 @@ export const CanvasStage = forwardRef<CanvasStageHandle, CanvasStageProps>(
           opacity: toolSettings.brushOpacity,
           constrain: e.shiftKey,
         });
-        overlayCanvas.getContext('2d')?.clearRect(0, 0, width, height);
+        actx.restore();
+        overlayCanvas.getContext('2d')?.clearRect(0, 0, bufW, bufH);
         shapeStartRef.current = null;
         onCommitLayerImage(activeLayerId, activeCanvas.toDataURL('image/png'));
         return;
@@ -1367,10 +1862,11 @@ export const CanvasStage = forwardRef<CanvasStageHandle, CanvasStageProps>(
         if (activeTexture && captured.length > 0) {
           const actx = activeCanvas.getContext('2d')!;
           if (octx) {
-            // Re-ensure texture mask on overlay then composite onto activeCanvas
             const texImg = getCachedTextureImage(activeTexture.dataUrl);
             if (texImg) {
-              octx.clearRect(0, 0, width, height);
+              octx.clearRect(0, 0, bufW, bufH);
+              octx.save();
+              octx.translate(padX, padY);
               drawStrokeOnContext(octx, captured, {
                 color: '#FFFFFF',
                 size: toolSettings.brushSize,
@@ -1380,6 +1876,7 @@ export const CanvasStage = forwardRef<CanvasStageHandle, CanvasStageProps>(
                 spacing: toolSettings.brushSpacing,
                 jitter: toolSettings.brushJitter,
               });
+              octx.restore();
               const pat = createScaledTexturePattern(
                 octx,
                 texImg,
@@ -1389,22 +1886,27 @@ export const CanvasStage = forwardRef<CanvasStageHandle, CanvasStageProps>(
                 octx.save();
                 octx.globalCompositeOperation = 'source-in';
                 octx.fillStyle = pat;
-                octx.fillRect(0, 0, width, height);
+                octx.fillRect(0, 0, bufW, bufH);
                 octx.restore();
               }
               actx.drawImage(overlayCanvas, 0, 0);
-              octx.clearRect(0, 0, width, height);
+              octx.clearRect(0, 0, bufW, bufH);
               onCommitLayerImage(activeLayerId, activeCanvas.toDataURL('image/png'));
               return;
             }
           }
         }
 
-        octx?.clearRect(0, 0, width, height);
+        octx?.clearRect(0, 0, bufW, bufH);
 
         if (toolSettings.vectorStrokeMode && captured.length > 0) {
-          // Commit as editable VectorStroke linked to active Linked Swatch
-          const simplified = simplifyPointsForNodes(captured, 3.0);
+          // Commit as editable VectorStroke; only simplify/correct when Stroke Correction is enabled
+          const finalPoints = toolSettings.strokeCorrection
+            ? simplifyPointsForNodes(
+                captured,
+                1.2 + toolSettings.brushSmoothing * 2.2
+              )
+            : captured;
           const stroke: VectorStroke = {
             id: makeId('vec'),
             layerId: activeLayerId,
@@ -1416,12 +1918,14 @@ export const CanvasStage = forwardRef<CanvasStageHandle, CanvasStageProps>(
             jitter: toolSettings.brushJitter,
             swatchId: activeSwatchId,
             color: activeColor,
-            points: simplified,
+            points: finalPoints,
           };
           onAddVectorStroke(stroke);
         } else {
           // Commit as raster pixels
           const actx = activeCanvas.getContext('2d')!;
+          actx.save();
+          actx.translate(padX, padY);
           drawStrokeOnContext(actx, captured, {
             color: activeColor,
             size: toolSettings.brushSize,
@@ -1431,6 +1935,7 @@ export const CanvasStage = forwardRef<CanvasStageHandle, CanvasStageProps>(
             spacing: toolSettings.brushSpacing,
             jitter: toolSettings.brushJitter,
           });
+          actx.restore();
           onCommitLayerImage(activeLayerId, activeCanvas.toDataURL('image/png'));
         }
         return;
@@ -1438,7 +1943,7 @@ export const CanvasStage = forwardRef<CanvasStageHandle, CanvasStageProps>(
 
       if (activeTool === 'eraser') {
         pointsRef.current = [];
-        onCommitLayerImage(activeLayerId, activeCanvas.toDataURL('image/png'));
+        commitActiveCanvasBuffer(activeCanvas);
       }
     };
 
@@ -1449,6 +1954,8 @@ export const CanvasStage = forwardRef<CanvasStageHandle, CanvasStageProps>(
       if (text && activeCanvas) {
         const ctx = activeCanvas.getContext('2d')!;
         ctx.save();
+        ctx.globalCompositeOperation = 'source-over';
+        ctx.translate(padX, padY);
         ctx.fillStyle = activeColor;
         ctx.globalAlpha = toolSettings.brushOpacity;
         ctx.font = `${toolSettings.textBold ? '700' : '500'} ${toolSettings.textSize}px "Plus Jakarta Sans", sans-serif`;
@@ -1464,10 +1971,18 @@ export const CanvasStage = forwardRef<CanvasStageHandle, CanvasStageProps>(
       cursorPos.inside &&
       !isPlaying &&
       !spacePressed &&
-      (activeTool === 'brush' || activeTool === 'eraser');
+      (activeAdjustment?.id === 'liquify' ||
+        (!activeAdjustment &&
+          (activeTool === 'brush' || activeTool === 'eraser' || activeTool === 'blur')));
 
     const brushCursorDiameter =
-      (activeTool === 'eraser' ? toolSettings.eraserSize : toolSettings.brushSize) * zoom;
+      (activeAdjustment?.id === 'liquify'
+        ? activeAdjustment.params.liquifySize
+        : activeTool === 'eraser'
+          ? toolSettings.eraserSize
+          : activeTool === 'blur'
+            ? toolSettings.blurSize
+            : toolSettings.brushSize) * zoom;
 
     const stageCursorClass =
       spacePressed || activeTool === 'pan'
@@ -1479,6 +1994,24 @@ export const CanvasStage = forwardRef<CanvasStageHandle, CanvasStageProps>(
             : activeTool === 'text'
               ? 'cursor-text'
               : 'cursor-default';
+
+    // Non-destructive Eye-Comfort virtual viewing backdrop & texture overlay
+    const virtualBackdropColor =
+      eyeComfort.mode === 'paper'
+        ? backgroundColor
+        : EYE_COMFORT_BACKDROPS[eyeComfort.mode].hex;
+
+    const backdropTextureUrl =
+      eyeComfort.textureEnabled && eyeComfort.texturePreset !== 'none'
+        ? getBackdropTextureDataUrl(eyeComfort.texturePreset)
+        : null;
+
+    const darkRoomInvertFilter =
+      eyeComfort.mode === 'dark-auto-invert'
+        ? eyeComfort.autoInvertInkColor === '#B8D4F5'
+          ? 'invert(0.88) hue-rotate(196deg) saturate(1.18) brightness(1.06)'
+          : 'invert(0.89) hue-rotate(180deg) brightness(1.04)'
+        : '';
 
     // Selected vector stroke for control point overlay
     const selectedVectorStroke =
@@ -1512,17 +2045,53 @@ export const CanvasStage = forwardRef<CanvasStageHandle, CanvasStageProps>(
           }}
         />
 
-        {/* Transformable Paper Sheet Container */}
+        {/* Transformable Paper Sheet / Camera Stage Container */}
         <div
+          ref={stageRef}
           style={{
             width,
             height,
             transform: `translate(${pan.x}px, ${pan.y}px) scale(${zoom})`,
             transformOrigin: 'center center',
-            backgroundColor,
+            backgroundColor: virtualBackdropColor,
           }}
-          className="relative shrink-0 shadow-[0_24px_64px_rgba(0,0,0,0.65)] ring-1 ring-white/10 overflow-hidden"
+          className={`relative shrink-0 shadow-[0_24px_64px_rgba(0,0,0,0.65)] ring-1 ring-white/15 ${
+            overscanEnabled && !isPlaying ? 'overflow-visible' : 'overflow-hidden'
+          }`}
         >
+          {/* Extended Overscan Outer Stage Board (visible when Overscan is enabled so you can draw off-stage for 2.5D camera pans) */}
+          {overscanEnabled && !isPlaying && (
+            <div
+              style={{
+                left: -padX,
+                top: -padY,
+                width: bufW,
+                height: bufH,
+                backgroundColor: virtualBackdropColor,
+                opacity: 0.55,
+              }}
+              className="pointer-events-none absolute border border-dashed border-[#5E667A]/60"
+            />
+          )}
+
+          {/* Non-Destructive Background Surface Texture Overlay */}
+          {backdropTextureUrl && (
+            <div
+              style={{
+                left: overscanEnabled && !isPlaying ? -padX : 0,
+                top: overscanEnabled && !isPlaying ? -padY : 0,
+                width: overscanEnabled && !isPlaying ? bufW : width,
+                height: overscanEnabled && !isPlaying ? bufH : height,
+                backgroundImage: `url(${backdropTextureUrl})`,
+                backgroundRepeat: 'repeat',
+                opacity: eyeComfort.textureOpacity,
+                mixBlendMode:
+                  eyeComfort.mode === 'dark-auto-invert' ? 'screen' : 'multiply',
+              }}
+              className="pointer-events-none absolute"
+            />
+          )}
+
           {/* Scene Viewport Container (Per-Layer 2.5D Multiplane Camera + Parallax + DOF Blur) */}
           <div className="relative w-full h-full">
             {/* Onion Skin Canvas (at active layer's multiplane transform) */}
@@ -1549,7 +2118,7 @@ export const CanvasStage = forwardRef<CanvasStageHandle, CanvasStageProps>(
               );
             })()}
 
-            {/* Multi-Layer Stack with 2.5D Multiplane Parallax, DOF Blur, Keyframe Tweening & Vector Strokes */}
+            {/* Multi-Layer Stack with 2.5D Multiplane Parallax, DOF Blur, Keyframe Tweening, Overscan & Eye-Comfort Auto-Invert */}
             {layers.map((layer, idx) => {
               if (!layer.visible) return null;
               const isActive = layer.id === activeLayerId;
@@ -1573,12 +2142,25 @@ export const CanvasStage = forwardRef<CanvasStageHandle, CanvasStageProps>(
                   : '';
               const combinedTransform = (camPart + layerPart).trim() || undefined;
 
+              const filters: string[] = [];
+              if (mp.blurPx > 0.1) filters.push(`blur(${mp.blurPx}px)`);
+              if (darkRoomInvertFilter && layer.role !== 'reference') {
+                filters.push(darkRoomInvertFilter);
+              }
+
               const layerTransformStyle: React.CSSProperties = {
                 opacity: Math.max(0, Math.min(1, tf.opacity)),
                 transform: combinedTransform,
                 transformOrigin: 'center center',
-                filter: mp.blurPx > 0.1 ? `blur(${mp.blurPx}px)` : undefined,
+                filter: filters.length > 0 ? filters.join(' ') : undefined,
                 imageRendering: layer.pixelEffect ? 'pixelated' : 'auto',
+              };
+
+              const bufPosStyle: React.CSSProperties = {
+                left: -padX,
+                top: -padY,
+                width: bufW,
+                height: bufH,
               };
 
               if (isActive) {
@@ -1590,29 +2172,34 @@ export const CanvasStage = forwardRef<CanvasStageHandle, CanvasStageProps>(
                   >
                     <canvas
                       ref={activeCanvasRef}
-                      width={width}
-                      height={height}
-                      className="pointer-events-none absolute inset-0 w-full h-full"
+                      width={bufW}
+                      height={bufH}
+                      style={bufPosStyle}
+                      className="pointer-events-none absolute max-w-none"
                     />
                     <canvas
                       ref={(el) => {
                         vectorCanvasRefs.current[layer.id] = el;
                       }}
-                      width={width}
-                      height={height}
-                      className="pointer-events-none absolute inset-0 w-full h-full"
+                      width={bufW}
+                      height={bufH}
+                      style={bufPosStyle}
+                      className="pointer-events-none absolute max-w-none"
                     />
                     <canvas
                       ref={overlayCanvasRef}
-                      width={width}
-                      height={height}
-                      className="pointer-events-none absolute inset-0 w-full h-full"
+                      width={bufW}
+                      height={bufH}
+                      style={bufPosStyle}
+                      className="pointer-events-none absolute max-w-none"
                     />
                   </div>
                 );
               }
 
-              const dataUrl = currentFrame?.layers[layer.id];
+              const dataUrl = currentFrame
+                ? resolveLayerImageUrl(currentFrame, layer, frames[0])
+                : undefined;
               return (
                 <div
                   key={`${layer.id}-${idx}`}
@@ -1620,20 +2207,21 @@ export const CanvasStage = forwardRef<CanvasStageHandle, CanvasStageProps>(
                   className="pointer-events-none absolute inset-0 w-full h-full"
                 >
                   {dataUrl && (
-                    <img
+                    <StageLayerImage
                       src={dataUrl}
                       alt={layer.name}
-                      draggable={false}
-                      className="pointer-events-none absolute inset-0 w-full h-full object-contain"
+                      stageWidth={width}
+                      stageHeight={height}
                     />
                   )}
                   <canvas
                     ref={(el) => {
                       vectorCanvasRefs.current[layer.id] = el;
                     }}
-                    width={width}
-                    height={height}
-                    className="pointer-events-none absolute inset-0 w-full h-full"
+                    width={bufW}
+                    height={bufH}
+                    style={bufPosStyle}
+                    className="pointer-events-none absolute max-w-none"
                   />
                 </div>
               );
@@ -1923,14 +2511,14 @@ export const CanvasStage = forwardRef<CanvasStageHandle, CanvasStageProps>(
               <>
                 <canvas
                   ref={activeCanvasRef}
-                  width={width}
-                  height={height}
+                  width={bufW}
+                  height={bufH}
                   className="hidden"
                 />
                 <canvas
                   ref={overlayCanvasRef}
-                  width={width}
-                  height={height}
+                  width={bufW}
+                  height={bufH}
                   className="hidden"
                 />
               </>
@@ -1938,30 +2526,77 @@ export const CanvasStage = forwardRef<CanvasStageHandle, CanvasStageProps>(
 
             {/* Inline Text Tool Input */}
             {textPlacement && (
-              <input
-                autoFocus
-                value={textPlacement.value}
-                onChange={(e) =>
-                  setTextPlacement({ ...textPlacement, value: e.target.value })
-                }
-                onBlur={commitTextStamp}
-                onKeyDown={(e) => {
-                  if (e.key === 'Enter') commitTextStamp();
-                  if (e.key === 'Escape') setTextPlacement(null);
-                }}
-                placeholder="Type text..."
+              <div
+                onPointerDown={(e) => e.stopPropagation()}
+                onMouseDown={(e) => e.stopPropagation()}
+                onClick={(e) => e.stopPropagation()}
                 style={{
                   left: textPlacement.x,
                   top: textPlacement.y,
-                  color: activeColor,
-                  fontSize: `${toolSettings.textSize}px`,
-                  fontWeight: toolSettings.textBold ? 700 : 500,
-                  lineHeight: 1.1,
                 }}
-                className="absolute bg-transparent border border-dashed border-[#F05438] px-1 outline-none min-w-[120px] z-30"
-              />
+                className="absolute z-40 pointer-events-auto flex flex-col items-start gap-1.5"
+              >
+                <input
+                  ref={textInputRef}
+                  autoFocus
+                  type="text"
+                  value={textPlacement.value}
+                  onChange={(e) =>
+                    setTextPlacement({ ...textPlacement, value: e.target.value })
+                  }
+                  onKeyDown={(e) => {
+                    e.stopPropagation();
+                    if (e.key === 'Enter') {
+                      e.preventDefault();
+                      commitTextStamp();
+                    }
+                    if (e.key === 'Escape') {
+                      e.preventDefault();
+                      setTextPlacement(null);
+                    }
+                  }}
+                  placeholder="Type text..."
+                  style={{
+                    color: activeColor,
+                    fontSize: `${toolSettings.textSize}px`,
+                    fontWeight: toolSettings.textBold ? 700 : 500,
+                    lineHeight: 1.1,
+                    fontFamily: '"Plus Jakarta Sans", sans-serif',
+                  }}
+                  className="bg-[#141518]/45 border border-dashed border-[#F05438] rounded px-1.5 py-0.5 outline-none min-w-[160px] placeholder:text-white/40"
+                />
+                <div
+                  style={{ transform: `scale(${Math.max(0.65, 1 / zoom)})`, transformOrigin: 'top left' }}
+                  className="flex items-center gap-1 bg-[#1B1D22] border border-[#323642] rounded-md px-1.5 py-1 shadow-xl"
+                >
+                  <button
+                    type="button"
+                    onClick={commitTextStamp}
+                    disabled={!textPlacement.value.trim()}
+                    className="px-2 py-0.5 rounded bg-[#F05438] hover:bg-[#E0462A] disabled:opacity-40 text-[11px] font-semibold text-white cursor-pointer"
+                  >
+                    Stamp (Enter)
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setTextPlacement(null)}
+                    className="px-2 py-0.5 rounded bg-[#262932] hover:bg-[#323642] text-[11px] text-[#C5CBD6] cursor-pointer"
+                  >
+                    Cancel
+                  </button>
+                </div>
+              </div>
             )}
           </div>
+
+          {/* Overscan Camera Safe Frame Indicator */}
+          {overscanEnabled && !isPlaying && (
+            <div className="pointer-events-none absolute inset-0 border-2 border-[#F05438]/85 z-20">
+              <div className="absolute -top-7 left-0 px-2 py-0.5 rounded bg-[#141518]/90 border border-[#F05438]/50 text-[11px] font-mono text-[#FF9B87] tabular-nums whitespace-nowrap">
+                Camera Frame · {width}×{height} · Overscan Extended Area Active
+              </div>
+            </div>
+          )}
 
           {/* Camera Layer Active Frame Indicator */}
           {applyCameraPreview && !isPlaying && (
@@ -2144,6 +2779,22 @@ export const CanvasStage = forwardRef<CanvasStageHandle, CanvasStageProps>(
             }}
           />
         )}
+
+        {/* Floating Studio Layer Adjustments Control Bar */}
+        {activeAdjustment &&
+          onUpdateAdjustmentParams &&
+          onResetAdjustment &&
+          onCancelAdjustment &&
+          onApplyAdjustment && (
+            <AdjustmentsBar
+              session={activeAdjustment}
+              layerName={activeLayer?.name || 'Active Layer'}
+              onUpdateParams={onUpdateAdjustmentParams}
+              onReset={onResetAdjustment}
+              onCancel={onCancelAdjustment}
+              onApply={onApplyAdjustment}
+            />
+          )}
 
         {/* Subtle Locked / Hidden Layer Toast */}
         {lockedNotice && (

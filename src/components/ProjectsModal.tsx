@@ -54,21 +54,22 @@ export const ProjectsModal: React.FC<ProjectsModalProps> = ({
   const [view, setView] = useState<'library' | 'new'>(initialView);
   const [name, setName] = useState('Untitled Flipbook');
   const [presetId, setPresetId] = useState(CANVAS_PRESETS[0].id);
+  const [customWidth, setCustomWidth] = useState(CANVAS_PRESETS[0].width);
+  const [customHeight, setCustomHeight] = useState(CANVAS_PRESETS[0].height);
   const [fps, setFps] = useState(12);
   const [frameCount, setFrameCount] = useState(1);
   const [bgColor, setBgColor] = useState('#FFFFFF');
   const [importError, setImportError] = useState<string | null>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
 
-  const selectedPreset =
-    CANVAS_PRESETS.find((p) => p.id === presetId) || CANVAS_PRESETS[0];
+  const clampDim = (v: number) => Math.max(256, Math.min(3840, Math.round(v / 2) * 2));
 
   const handleCreate = (e: React.FormEvent) => {
     e.preventDefault();
     onCreateProject({
       name: name.trim() || 'Untitled Flipbook',
-      width: selectedPreset.width,
-      height: selectedPreset.height,
+      width: clampDim(customWidth || 1280),
+      height: clampDim(customHeight || 720),
       fps,
       backgroundColor: bgColor,
       frameCount,
@@ -276,26 +277,33 @@ export const ProjectsModal: React.FC<ProjectsModalProps> = ({
                 />
               </div>
 
-              <div className="space-y-2">
+              <div className="space-y-2.5">
                 <label className="block text-xs font-medium text-[#C5CBD6]">
-                  Canvas Size
+                  Canvas Size (Preset or Custom)
                 </label>
-                <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
+                <div className="grid grid-cols-2 sm:grid-cols-5 gap-2">
                   {CANVAS_PRESETS.map((preset) => {
-                    const selected = preset.id === presetId;
+                    const selected =
+                      preset.id === presetId &&
+                      customWidth === preset.width &&
+                      customHeight === preset.height;
                     return (
                       <button
                         type="button"
                         key={preset.id}
-                        onClick={() => setPresetId(preset.id)}
-                        className={`p-3 rounded-lg border text-left transition-colors cursor-pointer ${
+                        onClick={() => {
+                          setPresetId(preset.id);
+                          setCustomWidth(preset.width);
+                          setCustomHeight(preset.height);
+                        }}
+                        className={`p-2.5 rounded-lg border text-left transition-colors cursor-pointer ${
                           selected
                             ? 'bg-[#262A34] border-[#F05438] text-white'
                             : 'bg-[#141518] border-[#2A2D36] text-[#A6AEBC] hover:border-[#424756]'
                         }`}
                       >
                         <div className="text-xs font-semibold">{preset.ratio}</div>
-                        <div className="text-[11px] text-[#8F97A7] mt-0.5">
+                        <div className="text-[11px] text-[#8F97A7] mt-0.5 truncate">
                           {preset.label}
                         </div>
                         <div className="text-[10px] font-mono tabular-nums text-[#6F7787] mt-1">
@@ -304,6 +312,44 @@ export const ProjectsModal: React.FC<ProjectsModalProps> = ({
                       </button>
                     );
                   })}
+                </div>
+
+                <div className="flex items-center gap-2.5 pt-1">
+                  <div className="flex-1">
+                    <label className="block text-[11px] text-[#8E96A8] mb-1">
+                      Width (px)
+                    </label>
+                    <input
+                      type="number"
+                      min={256}
+                      max={3840}
+                      step={2}
+                      value={customWidth}
+                      onChange={(e) => {
+                        setPresetId('custom');
+                        setCustomWidth(Number(e.target.value));
+                      }}
+                      className="w-full bg-[#141518] border border-[#2F333E] rounded-md px-2.5 py-1.5 text-xs font-mono tabular-nums text-white focus:outline-none focus:border-[#F05438]"
+                    />
+                  </div>
+                  <div className="pt-5 text-xs text-[#6F7787]">×</div>
+                  <div className="flex-1">
+                    <label className="block text-[11px] text-[#8E96A8] mb-1">
+                      Height (px)
+                    </label>
+                    <input
+                      type="number"
+                      min={256}
+                      max={3840}
+                      step={2}
+                      value={customHeight}
+                      onChange={(e) => {
+                        setPresetId('custom');
+                        setCustomHeight(Number(e.target.value));
+                      }}
+                      className="w-full bg-[#141518] border border-[#2F333E] rounded-md px-2.5 py-1.5 text-xs font-mono tabular-nums text-white focus:outline-none focus:border-[#F05438]"
+                    />
+                  </div>
                 </div>
               </div>
 
